@@ -1,15 +1,21 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 import aiohttp
 import structlog
 from aiogram import Bot, Dispatcher
-from aiogram.filters import CommandStart
-from aiogram.types import Message, TelegramObject
+from aiogram.types import BotCommand, TelegramObject
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
 
+from app.bot.handlers import router
 from app.config import Settings
+from app.db.backup import backups_forever
+from app.db.session import make_engine
+from app.gcal.client import gcal_from_settings
 from app.i18n import fr
 
 log = structlog.get_logger()
@@ -28,10 +34,6 @@ def only_user(user_id: int) -> Middleware:
         return await handler(event, data)
 
     return middleware
-
-
-async def start(message: Message) -> None:
-    await message.answer(fr.START)
 
 
 async def ping_forever(url: str) -> None:
@@ -73,16 +75,25 @@ def setup_logging() -> None:
 async def main() -> None:
     setup_logging()
     settings = Settings()
+    engine = make_engine(settings.database_url)
+    gcal = gcal_from_settings(settings)
+    bot = Bot(settings.telegram_token.get_secret_value())
 
-    dp = Dispatcher()
+    # db and gcal are injected into handlers by argument name.
+    dp = Dispatcher(db=sessionmaker(engine, expire_on_commit=False), gcal=gcal)
     dp.update.outer_middleware(only_user(settings.telegram_user_id))
-    dp.message.register(start, CommandStart())
+    dp.include_router(router)
+    await bot.set_my_commands(
+        [BotCommand(command=c, description=d) for c, d in fr.COMMANDS.items()]
+    )
 
+    db_file = Path(make_url(settings.database_url).database or "data/bot.db")
+    background = [asyncio.create_task(backups_forever(db_file, bot, settings.telegram_user_id))]
     if settings.healthcheck_url:
-        _ping = asyncio.create_task(ping_forever(settings.healthcheck_url))  # keep a reference
+        background.append(asyncio.create_task(ping_forever(settings.healthcheck_url)))
 
-    log.info("bot_starting")
-    await dp.start_polling(Bot(settings.telegram_token.get_secret_value()))
+    log.info("bot_starting", calendar_configured=gcal is not None)
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":

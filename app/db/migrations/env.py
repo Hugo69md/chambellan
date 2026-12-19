@@ -1,5 +1,6 @@
 from alembic import context
 
+import app.domain.models  # noqa: F401  (registers tables for autogenerate)
 from app.config import Settings
 from app.db.session import Base, make_engine
 

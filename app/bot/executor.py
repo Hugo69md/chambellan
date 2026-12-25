@@ -16,7 +16,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import TZ
-from app.domain.models import AuditLog, Batch, ListItem, Task, TaskStatus
+from app.domain.models import AuditLog, Batch, ListItem, Setting, Task, TaskStatus
 from app.gcal.client import GCal
 from app.gcal.mapping import fixed_event, task_event
 from app.i18n import fr
@@ -370,6 +370,15 @@ class Executor:
     def _set(self, task_id: int, **values: Any) -> None:
         with self.db.begin() as s:
             s.execute(update(Task).where(Task.id == task_id).values(**values))
+
+    def setting(self, key: str) -> Any:
+        with self.db() as s:
+            row = s.get(Setting, key)
+            return None if row is None else row.value
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self.db.begin() as s:
+            s.merge(Setting(key=key, value=value))
 
     def get_task(self, task_id: int) -> Task | None:
         with self.db() as s:

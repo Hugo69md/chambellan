@@ -27,6 +27,16 @@ class UTCDateTime(TypeDecorator[datetime]):
         return None if value is None else value.replace(tzinfo=UTC)
 
 
+def migrate(url: str) -> None:
+    """Bring one DB to the latest schema (each user has their own)."""
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config("alembic.ini")
+    cfg.attributes["url"] = url
+    command.upgrade(cfg, "head")
+
+
 def make_engine(url: str) -> Engine:
     engine = create_engine(url)
 

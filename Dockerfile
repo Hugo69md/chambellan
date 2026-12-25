@@ -7,4 +7,4 @@ RUN pip install --no-cache-dir . \
     && useradd --create-home bot \
     && mkdir data && chown bot data
 USER bot
-CMD ["sh", "-c", "alembic upgrade head && exec python -m app.main"]
+CMD ["python", "-m", "app.main"]

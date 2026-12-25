@@ -72,6 +72,15 @@ class Batch(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
 
+class Setting(Base):
+    """Per-user settings (calendar ids now, the routine from Phase 3). One DB per user."""
+
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[Any] = mapped_column(JSON)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 

@@ -14,7 +14,8 @@ HELP = (
     "/today · /tomorrow : ton programme\n"
     "/inbox · /backlog : tes tâches\n"
     "/lists · /list courses : tes listes\n"
-    "/undo : annule la dernière action"
+    "/undo : annule la dernière action\n"
+    "/setup : connecter ton Google Agenda"
 )
 COMMANDS = {
     "add": "Ajouter une tâche (sans IA)",
@@ -24,6 +25,7 @@ COMMANDS = {
     "backlog": "Backlog",
     "lists": "Listes",
     "undo": "Annuler la dernière action",
+    "setup": "Connecter Google Agenda",
     "help": "Aide",
 }
 
@@ -46,7 +48,7 @@ UNDO_FAILED = "⚠️ Impossible d'annuler (calendrier injoignable). Réessaie d
 EXPIRED = "Plus d'actualité."
 TASK_NOT_FOUND = "❓ Je ne trouve pas cette tâche."
 
-CALENDAR_NOT_CONFIGURED = "📅 Le calendrier n'est pas encore configuré."
+CALENDAR_NOT_CONFIGURED = "📅 Aucun agenda connecté. Tape /setup pour le connecter."
 CALENDAR_ERROR = "⚠️ Calendrier injoignable. Réessaie dans un moment."
 NOT_IN_CALENDAR = "\n   ⚠️ Pas dans le calendrier (indisponible)."
 ALL_DAY = "Journée"
@@ -57,6 +59,51 @@ NO_LISTS = "Aucune liste. Ex. : « ajoute du lait aux courses »."
 CLEAR_CHECKED = "🧹 Retirer les cochés"
 
 BACKUP_CAPTION = "💾 Sauvegarde hebdo de la base de données."
+
+# --- welcome + Google Calendar setup (app/bot/setup.py) ---
+SETUP_OFFER = (
+    "📅 Pour que je mette tes tâches et tes rdv dans ton agenda, connecte ton Google Agenda "
+    "(5 min). Sans agenda, tout le reste marche déjà."
+)
+SETUP_BUTTON = "📅 Connecter mon agenda"
+SETUP_LATER_BUTTON = "Plus tard"
+SETUP_LATER = "OK. Tape /setup quand tu veux."
+SETUP_FIXE = "✅ 🤖 Planning connecté.\n\n👉 Maintenant, envoie-moi l'ID de 📌 Fixe."
+SETUP_DONE = (
+    "✅ Agenda connecté ! Tes tâches vont dans 🤖 Planning, tes rdv dans 📌 Fixe.\n\n"
+    "Pour les voir sur ton téléphone :\n"
+    "• Android : appli Google Agenda → ☰ → coche 🤖 Planning et 📌 Fixe.\n"
+    "• iPhone : Réglages → Apps → Calendrier → Comptes → ajoute ton compte Google. "
+    "S'ils n'apparaissent pas : calendar.google.com/calendar/syncselect et coche-les.\n\n"
+    "Essaie : « dentiste vendredi 10h »."
+)
+
+
+def setup_steps(email: str) -> str:
+    """HTML: the address is in <code> so one tap copies it."""
+    return (
+        "📅 <b>Connecter ton Google Agenda</b> (plus simple sur ordinateur)\n\n"
+        "1. Ouvre calendar.google.com\n"
+        "2. À gauche, « Autres agendas » → ＋ → « Créer un agenda ». "
+        "Nomme-le « 🤖 Planning ». Refais pareil pour « 📌 Fixe ».\n"
+        "3. Pour chacun des deux : ⋮ → « Paramètres et partage » → « Partager avec des "
+        "personnes ou des groupes spécifiques » → ajoute cette adresse :\n"
+        f"<code>{email}</code>\n"
+        "avec l'autorisation « <b>Apporter des modifications aux événements</b> » "
+        "(pas « Afficher… »).\n"
+        "4. Sur la même page, section « Intégrer l'agenda » : copie l'« ID de l'agenda » "
+        "(il finit par @group.calendar.google.com).\n\n"
+        "👉 Envoie-moi l'ID de 🤖 Planning."
+    )
+
+
+def setup_no_access(email: str) -> str:
+    return (
+        "❌ Je n'arrive pas à écrire dans cet agenda. Vérifie l'ID, et qu'il est partagé avec\n"
+        f"<code>{email}</code>\n"
+        "en « Apporter des modifications aux événements ». Puis renvoie-moi l'ID."
+    )
+
 
 WEEKDAYS = ("lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim.")
 MONTHS = (

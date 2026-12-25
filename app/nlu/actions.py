@@ -129,7 +129,7 @@ TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "submit",
-        "description": "Submit every action understood from Hugo's message.",
+        "description": "Submit every action understood from the user's message.",
         "parameters": {
             "type": "object",
             "properties": {

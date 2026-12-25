@@ -2,15 +2,18 @@ import asyncio
 import base64
 import json
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
+from uuid import uuid4
 
+import structlog
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from app.config import Settings
-from app.gcal.mapping import is_ours
+from app.gcal.mapping import fixed_event, is_ours
+
+log = structlog.get_logger()
 
 SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 T = TypeVar("T")
@@ -26,7 +29,7 @@ class GCal:
         self.planning_id = planning_id
         self.fixe_id = fixe_id  # 📌 Fixe: fixed events the bot creates on request
         self.read_ids = read_ids
-        # ponytail: one lock serialises every call (httplib2 isn't thread-safe). Fine for one user.
+        # One lock per GCal, and one GCal (own service) per user: httplib2 isn't thread-safe.
         self._lock = asyncio.Lock()
 
     async def _run(self, fn: Callable[[], T]) -> T:
@@ -105,12 +108,42 @@ class GCal:
         return await self._run(call)
 
 
-def gcal_from_settings(s: Settings) -> GCal | None:
-    key = s.google_service_account_b64.get_secret_value() if s.google_service_account_b64 else ""
-    if not (key and s.gcal_planning_id):
+def _key_info(key_b64: str) -> dict[str, Any]:
+    return json.loads(base64.b64decode(key_b64))  # type: ignore[no-any-return]
+
+
+def service_email(key_b64: str) -> str:
+    """The address users share their calendars with."""
+    return str(_key_info(key_b64)["client_email"])
+
+
+def make_gcal(
+    key_b64: str, planning: str | None, fixe: str | None = None, primary: str | None = None
+) -> GCal | None:
+    if not (key_b64 and planning):
         return None
-    info = json.loads(base64.b64decode(key))
-    creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)  # type: ignore[no-untyped-call]
+    creds = service_account.Credentials.from_service_account_info(_key_info(key_b64), scopes=SCOPES)  # type: ignore[no-untyped-call]
     service = build("calendar", "v3", credentials=creds, cache_discovery=False)
-    read_ids = [c for c in (s.gcal_planning_id, s.gcal_fixe_id, s.gcal_primary_id) if c]
-    return GCal(service, s.gcal_planning_id, read_ids, s.gcal_fixe_id)
+    read_ids = [c for c in (planning, fixe, primary) if c]
+    return GCal(service, planning, read_ids, fixe)
+
+
+async def can_write(key_b64: str, calendar_id: str) -> bool:
+    """Shared with us *with edit rights*? (Google's default share is read-only.)
+
+    Writes and deletes a 1-minute test event: reading alone doesn't prove it.
+    """
+    try:
+        g = make_gcal(key_b64, calendar_id)
+        if g is None:
+            return False
+        start = datetime.now(UTC)
+        eid = uuid4().hex
+        await g.insert(fixed_event(eid, "test", start, start + timedelta(minutes=1)))
+        await g.delete_ours(eid)
+        return True
+    except Exception as e:  # 404 not shared / 403 read-only / bad id
+        log.info(
+            "calendar_check_failed", error=type(e).__name__, status=getattr(e, "status_code", None)
+        )
+        return False

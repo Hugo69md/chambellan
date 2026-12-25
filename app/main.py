@@ -1,41 +1,23 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 import structlog
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand, TelegramObject
-from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
+from aiogram.types import BotCommand
 
+from app.bot import setup
+from app.bot.accounts import Accounts, per_user
 from app.bot.executor import Executor
 from app.bot.handlers import router, voice_queue_forever
 from app.config import Settings
 from app.db.backup import backups_forever
-from app.db.session import make_engine
-from app.gcal.client import gcal_from_settings
 from app.i18n import fr
 from app.nlu.llm_router import groq_client, router_from_settings
 
 log = structlog.get_logger()
-
-Handler = Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]]
-Middleware = Callable[[Handler, TelegramObject, dict[str, Any]], Awaitable[Any]]
-
-
-def only_user(user_id: int) -> Middleware:
-    """Silently drop every update that isn't from the whitelisted user."""
-
-    async def middleware(handler: Handler, event: TelegramObject, data: dict[str, Any]) -> Any:
-        user = data.get("event_from_user")
-        if user is None or user.id != user_id:
-            return None
-        return await handler(event, data)
-
-    return middleware
 
 
 async def ping_forever(url: str) -> None:
@@ -68,6 +50,8 @@ def setup_logging() -> None:
         )
     )
     logging.basicConfig(handlers=[handler], level=logging.INFO)
+    logging.getLogger("alembic").setLevel(logging.WARNING)  # plugin chatter at each start
+    logging.getLogger("alembic.runtime.migration").setLevel(logging.INFO)  # "Running upgrade"
     structlog.configure(
         processors=[*pre_chain, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -77,33 +61,38 @@ def setup_logging() -> None:
 async def main() -> None:
     setup_logging()
     settings = Settings()
-    engine = make_engine(settings.database_url)
-    gcal = gcal_from_settings(settings)
-    ex = Executor(sessionmaker(engine, expire_on_commit=False), gcal)
     llm = router_from_settings(settings)
     stt = groq_client(settings)
     bot = Bot(settings.telegram_token.get_secret_value())
+    background: list[asyncio.Task[Any]] = []
 
-    # Injected into handlers by argument name.
-    dp = Dispatcher(ex=ex, llm=llm, stt=stt)
-    dp.update.outer_middleware(only_user(settings.telegram_user_id))
+    def start_jobs(uid: int, home: Path, ex: Executor) -> None:
+        """Per user: daily backup of their DB (weekly copy to them), their voice queue."""
+        background.append(asyncio.create_task(backups_forever(accounts.db_file(uid), bot, uid)))
+        background.append(
+            asyncio.create_task(voice_queue_forever(bot, uid, ex, llm, stt, home / "voice"))
+        )
+
+    accounts = Accounts(settings, start_jobs)
+    for uid in accounts.known():  # migrates each DB, restarts their jobs
+        accounts.get(uid)
+
+    # Injected into handlers by argument name; `ex`, `home`, `accounts` by `per_user`.
+    dp = Dispatcher(llm=llm, stt=stt)
+    dp.update.outer_middleware(per_user(accounts))
+    dp.include_router(setup.router)  # first: /start, /setup and pasted calendar ids
     dp.include_router(router)
     await bot.set_my_commands(
         [BotCommand(command=c, description=d) for c, d in fr.COMMANDS.items()]
     )
-
-    db_file = Path(make_url(settings.database_url).database or "data/bot.db")
-    uid = settings.telegram_user_id
-    background = [
-        asyncio.create_task(backups_forever(db_file, bot, uid)),
-        asyncio.create_task(voice_queue_forever(bot, uid, ex, llm, stt)),
-    ]
     if settings.healthcheck_url:
         background.append(asyncio.create_task(ping_forever(settings.healthcheck_url)))
 
     log.info(
         "bot_starting",
-        calendar_configured=gcal is not None,
+        users=len(accounts.known()),
+        guests_allowed=len(settings.telegram_guest_ids),
+        hugo_calendar=accounts.get(accounts.admin).gcal is not None,
         llm=[p.name for p in llm.providers] if llm else [],
         stt=stt is not None,
     )

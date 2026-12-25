@@ -7,7 +7,7 @@ from typing import Any
 import structlog
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     CallbackQuery,
@@ -31,8 +31,9 @@ from app.stt.groq import transcribe
 
 log = structlog.get_logger()
 router = Router()
-VOICE_DIR = Path("data/voice")  # audio kept only while Groq is unavailable
-_busy: set[int] = set()  # question placeholders being answered (double taps)
+# (user id, task id): question placeholders being answered (double taps). Task ids are per
+# user DB, so the user id is part of the key.
+_busy: set[tuple[int, int]] = set()
 
 
 class UndoCb(CallbackData, prefix="ub"):
@@ -176,11 +177,6 @@ async def answer_query(bot: Bot, chat_id: int, ex: Executor, q: Query) -> None:
 # --- messages -------------------------------------------------------------------------------
 
 
-@router.message(CommandStart())
-async def start(message: Message) -> None:
-    await message.answer(fr.START)
-
-
 @router.message(Command("help"))
 async def help_(message: Message) -> None:
     await message.answer(fr.HELP)
@@ -251,7 +247,9 @@ async def undo_last(message: Message, bot: Bot, ex: Executor) -> None:
 
 
 @router.message(F.voice | F.audio | F.video_note)
-async def voice(message: Message, bot: Bot, ex: Executor, llm: LLMRouter | None, stt: Any) -> None:
+async def voice(
+    message: Message, bot: Bot, ex: Executor, llm: LLMRouter | None, stt: Any, home: Path
+) -> None:
     media = message.voice or message.audio or message.video_note
     assert media is not None
     if message.video_note:
@@ -260,9 +258,10 @@ async def voice(message: Message, bot: Bot, ex: Executor, llm: LLMRouter | None,
         ext = Path(message.audio.file_name or "a.mp3").suffix or ".mp3"
     else:
         ext = ".ogg"
-    VOICE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = VOICE_DIR / f"tmp-{message.message_id}{ext}"
-    queued = VOICE_DIR / f"{message.message_id}{ext}"
+    voice_dir = home / "voice"  # audio kept only while Groq is unavailable
+    voice_dir.mkdir(parents=True, exist_ok=True)
+    tmp = voice_dir / f"tmp-{message.message_id}{ext}"
+    queued = voice_dir / f"{message.message_id}{ext}"
     await bot.download(media, destination=tmp)
     async with ChatActionSender.typing(bot=bot, chat_id=message.chat.id):
         text = await transcribe(stt, tmp)
@@ -288,12 +287,12 @@ async def voice_text(
 
 
 async def voice_queue_forever(
-    bot: Bot, chat_id: int, ex: Executor, llm: LLMRouter | None, stt: Any
+    bot: Bot, chat_id: int, ex: Executor, llm: LLMRouter | None, stt: Any, voice_dir: Path
 ) -> None:
     """Voice notes kept while Groq was down: transcribe and handle them once it is back."""
-    VOICE_DIR.mkdir(parents=True, exist_ok=True)
+    voice_dir.mkdir(parents=True, exist_ok=True)
     while True:
-        for path in sorted(VOICE_DIR.glob("[0-9]*"), key=lambda p: p.stat().st_mtime):
+        for path in sorted(voice_dir.glob("[0-9]*"), key=lambda p: p.stat().st_mtime):
             text = await transcribe(stt, path)
             if text is None:
                 break  # still down
@@ -358,10 +357,11 @@ async def answer_cb(
 ) -> None:
     t = ex.get_task(callback_data.task_id)
     msg = cb.message
-    if t is None or t.status != TaskStatus.inbox or not isinstance(msg, Message) or t.id in _busy:
+    key = (cb.from_user.id, callback_data.task_id)
+    if t is None or t.status != TaskStatus.inbox or not isinstance(msg, Message) or key in _busy:
         await cb.answer(fr.EXPIRED)
         return
-    _busy.add(t.id)
+    _busy.add(key)
     try:
         rows = msg.reply_markup.inline_keyboard if msg.reply_markup else []
         options = [b.text for row in rows for b in row]
@@ -372,7 +372,7 @@ async def answer_cb(
         text = fr.answered(t.title, msg.text or "", choice)
         await handle(bot, msg.chat.id, text, ex, llm, via=t.created_via, drop=t.id, can_ask=False)
     finally:
-        _busy.discard(t.id)
+        _busy.discard(key)
 
 
 def list_view(ex: Executor, name: str) -> tuple[str, InlineKeyboardMarkup | None]:

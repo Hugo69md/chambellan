@@ -11,12 +11,14 @@ from aiogram.types import BotCommand, TelegramObject
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
-from app.bot.handlers import router
+from app.bot.executor import Executor
+from app.bot.handlers import router, voice_queue_forever
 from app.config import Settings
 from app.db.backup import backups_forever
 from app.db.session import make_engine
 from app.gcal.client import gcal_from_settings
 from app.i18n import fr
+from app.nlu.llm_router import groq_client, router_from_settings
 
 log = structlog.get_logger()
 
@@ -77,10 +79,13 @@ async def main() -> None:
     settings = Settings()
     engine = make_engine(settings.database_url)
     gcal = gcal_from_settings(settings)
+    ex = Executor(sessionmaker(engine, expire_on_commit=False), gcal)
+    llm = router_from_settings(settings)
+    stt = groq_client(settings)
     bot = Bot(settings.telegram_token.get_secret_value())
 
-    # db and gcal are injected into handlers by argument name.
-    dp = Dispatcher(db=sessionmaker(engine, expire_on_commit=False), gcal=gcal)
+    # Injected into handlers by argument name.
+    dp = Dispatcher(ex=ex, llm=llm, stt=stt)
     dp.update.outer_middleware(only_user(settings.telegram_user_id))
     dp.include_router(router)
     await bot.set_my_commands(
@@ -88,11 +93,20 @@ async def main() -> None:
     )
 
     db_file = Path(make_url(settings.database_url).database or "data/bot.db")
-    background = [asyncio.create_task(backups_forever(db_file, bot, settings.telegram_user_id))]
+    uid = settings.telegram_user_id
+    background = [
+        asyncio.create_task(backups_forever(db_file, bot, uid)),
+        asyncio.create_task(voice_queue_forever(bot, uid, ex, llm, stt)),
+    ]
     if settings.healthcheck_url:
         background.append(asyncio.create_task(ping_forever(settings.healthcheck_url)))
 
-    log.info("bot_starting", calendar_configured=gcal is not None)
+    log.info(
+        "bot_starting",
+        calendar_configured=gcal is not None,
+        llm=[p.name for p in llm.providers] if llm else [],
+        stt=stt is not None,
+    )
     await dp.start_polling(bot)
 
 

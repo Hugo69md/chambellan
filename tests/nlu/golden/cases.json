@@ -1,0 +1,113 @@
+{
+  "now": "2026-12-19T10:00",
+  "tasks": [
+    [3, "Faire les impôts"],
+    [12, "Réparer le vélo"],
+    [15, "Envoyer le CV à Decathlon"],
+    [21, "Laver la voiture"]
+  ],
+  "lists": ["courses", "bricolage"],
+  "cases": [
+    {"text": "acheter du savon, appeler la banque demain, dentiste vendredi 10h", "expect": [
+      {"type": "add_list_item", "list_name": "courses", "items": ["savon"]},
+      {"type": "create_task", "day": "2026-12-20"},
+      {"type": "create_fixed_event", "start": "2026-12-25T10:00"}]},
+    {"text": "ajoute du lait et des oeufs à la liste de courses", "expect": [
+      {"type": "add_list_item", "list_name": "courses", "items": ["lait", "oeufs"]}]},
+    {"text": "faut que j'achète des vis et une perceuse pour le bricolage", "expect": [
+      {"type": "add_list_item", "list_name": "bricolage", "items": ["vis", "perceuse"]}]},
+    {"text": "ajoute 2 litres de lait aux courses", "expect": [
+      {"type": "add_list_item", "list_name": "courses", "items": ["2 litres de lait"]}]},
+    {"text": "acheter des piles, du dentifrice et du pain", "expect": [
+      {"type": "add_list_item", "items": ["piles", "dentifrice", "pain"]}]},
+    {"text": "buy milk and eggs", "expect": [
+      {"type": "add_list_item", "items": ["milk", "eggs"]}]},
+    {"text": "rdv médecin lundi à 9h30", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-21T09:30"}]},
+    {"text": "réunion vendredi 14h", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-25T14:00"}]},
+    {"text": "entretien mardi 11h et kiné vendredi 18h", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-22T11:00"},
+      {"type": "create_fixed_event", "start": "2026-12-25T18:00"}]},
+    {"text": "shift amazon dimanche 21h", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-20T21:00"}]},
+    {"text": "cours de maths mercredi 14h", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-23T14:00"}]},
+    {"text": "rdv chez le dentiste le 3 janvier à 15h", "expect": [
+      {"type": "create_fixed_event", "start": "2027-01-03T15:00"}]},
+    {"text": "entretien avec le recruteur jeudi 14h30", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-24T14:30"}]},
+    {"text": "appeler maman demain 18h", "expect": [
+      {"type": "create_task", "start": "2026-12-20T18:00", "context": "phone"}]},
+    {"text": "call the bank tomorrow at 6pm", "expect": [
+      {"type": "create_task", "start": "2026-12-20T18:00"}]},
+    {"text": "remind me to water the plants tonight at 9", "expect": [
+      {"type": "create_task", "start": "2026-12-19T21:00"}]},
+    {"text": "ce soir 21h appeler Julie", "expect": [
+      {"type": "create_task", "start": "2026-12-19T21:00"}]},
+    {"text": "faut que je pense à rappeler le garage lundi vers 9h", "expect": [
+      {"type": "create_task", "start": "2026-12-21T09:00"}]},
+    {"text": "dans 2 semaines renouveler l'ordonnance", "expect": [
+      {"type": "create_task", "day": "2027-01-02"}]},
+    {"text": "préparer le cours de maths demain", "expect": [
+      {"type": "create_task", "day": "2026-12-20"}]},
+    {"text": "pense à envoyer le mail au prof", "expect": [
+      {"type": "create_task"}]},
+    {"text": "faut que je range l'appart et que je fasse une lessive", "expect": [
+      {"type": "create_task"}, {"type": "create_task"}]},
+    {"text": "mettre à jour mon CV sur l'ordi", "expect": [
+      {"type": "create_task", "context": "home_pc"}]},
+    {"text": "passer à la poste", "expect": [
+      {"type": "create_task", "context": "errand"}]},
+    {"text": "rappelle-moi d'appeler le garage", "expect": [
+      {"type": "create_task", "context": "phone"}]},
+    {"text": "déclarer la mutuelle avant le 15 janvier", "expect": [
+      {"type": "create_task", "deadline": "2027-01-15"}]},
+    {"text": "je dois rendre le rapport de stage d'ici vendredi", "expect": [
+      {"type": "create_task", "deadline": "2026-12-25"}]},
+    {"text": "c'est urgent, payer la facture EDF aujourd'hui", "expect": [
+      {"type": "create_task", "urgent": true, "day": "2026-12-19"}]},
+    {"text": "réserver le contrôle technique, c'est important", "expect": [
+      {"type": "create_task", "important": true}]},
+    {"text": "idée de projet : une app pour suivre mes plantes", "expect": [
+      {"type": "create_task", "someday": true}]},
+    {"text": "un jour j'aimerais apprendre le piano", "expect": [
+      {"type": "create_task", "someday": true}]},
+    {"text": "dentiste vendredi 10h et acheter du dentifrice", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-25T10:00"},
+      {"type": "add_list_item", "items": ["dentifrice"]}]},
+    {"text": "tomorrow morning gym at 8 puis courses : bananes et riz", "expect": [
+      {"type": "create_task", "start": "2026-12-20T08:00"},
+      {"type": "add_list_item", "items": ["bananes", "riz"]}]},
+    {"text": "faut que je m'inscrive à l'auto-école, et rdv kiné mardi 17h", "expect": [
+      {"type": "create_task"},
+      {"type": "create_fixed_event", "start": "2026-12-22T17:00"}]},
+    {"text": "j'ai fini les impôts", "expect": [{"type": "complete_task", "task_id": 3}]},
+    {"text": "c'est bon j'ai réparé le vélo", "expect": [{"type": "complete_task", "task_id": 12}]},
+    {"text": "done with the car wash", "expect": [{"type": "complete_task", "task_id": 21}]},
+    {"text": "supprime la tâche laver la voiture", "expect": [{"type": "delete_task", "task_id": 21}]},
+    {"text": "laisse tomber le CV pour Decathlon", "expect": [{"type": "delete_task", "task_id": 15}]},
+    {"text": "décale laver la voiture à jeudi 10h", "expect": [
+      {"type": "update_task", "task_id": 21, "start": "2026-12-24T10:00"}]},
+    {"text": "move the bike repair to monday", "expect": [
+      {"type": "update_task", "task_id": 12, "day": "2026-12-21"}]},
+    {"text": "les impôts c'est pour avant le 31", "expect": [
+      {"type": "update_task", "task_id": 3, "deadline": "2026-12-31"}]},
+    {"text": "qu'est-ce que j'ai demain ?", "expect": [
+      {"type": "query", "kind": "agenda", "day": "2026-12-20"}]},
+    {"text": "what's on today", "expect": [{"type": "query", "kind": "agenda"}]},
+    {"text": "est-ce que j'ai quelque chose mercredi ?", "expect": [
+      {"type": "query", "kind": "agenda", "day": "2026-12-23"}]},
+    {"text": "montre-moi la liste de courses", "expect": [
+      {"type": "query", "kind": "list", "list_name": "courses"}]},
+    {"text": "c'est quoi mon backlog", "expect": [{"type": "query", "kind": "backlog"}]},
+    {"text": "supprime la liste des courses", "expect": [
+      {"type": "remove_from_list", "list_name": "courses", "items": []}]},
+    {"text": "enlève le savon de la liste de courses", "expect": [
+      {"type": "remove_from_list", "list_name": "courses", "items": ["savon"]}]},
+    {"text": "j'ai acheté les vis", "expect": [
+      {"type": "remove_from_list", "items": ["vis"]}]},
+    {"text": "asdfgh", "expect": [{"type": "clarify"}]},
+    {"text": "le truc là", "expect": [{"type": "clarify"}]}
+  ]
+}

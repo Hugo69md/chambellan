@@ -37,7 +37,7 @@ class ParsedAdd:
     duration_min: int
 
 
-def _day(token: str, today: date) -> tuple[date, bool] | None:
+def parse_day(token: str, today: date) -> tuple[date, bool] | None:
     """(date, is_weekday) for a day token, None if it isn't one."""
     tok = token.lower().replace("’", "'").rstrip(".")
     if tok in RELATIVE:
@@ -60,7 +60,7 @@ def parse_add(text: str, now: datetime) -> ParsedAdd:
     if not tokens:
         return ParsedAdd("", None, 0)
     i = 0
-    day = _day(tokens[0], now.date())
+    day = parse_day(tokens[0], now.date())
     if day:
         i = 1
 

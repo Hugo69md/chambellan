@@ -19,3 +19,14 @@ class Settings(BaseSettings):
     gcal_planning_id: str | None = None  # 🤖 Planning: the bot writes here
     gcal_fixe_id: str | None = None  # 📌 Fixe: read-only for now
     gcal_primary_id: str | None = None  # Hugo's own calendar: read-only, always locked
+
+    # LLM + speech-to-text (Phase 2). Groq first, OpenRouter's free models as fallback.
+    # Without any key the bot runs in degraded mode: everything goes to the inbox.
+    groq_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    # Free models rotate: refresh from openrouter.ai/models?supported_parameters=tools
+    openrouter_models: list[str] = [
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "google/gemma-4-31b-it:free",
+        "z-ai/glm-5.3:free",
+    ]

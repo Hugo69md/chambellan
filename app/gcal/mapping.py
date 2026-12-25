@@ -25,24 +25,29 @@ def is_movable(event: Mapping[str, Any]) -> bool:
     return is_ours(event) and _private(event).get("locked") == "false"
 
 
-def task_event(
-    event_id: str, task_id: int, title: str, start: datetime, end: datetime
+def _event(
+    event_id: str, title: str, start: datetime, end: datetime, private: dict[str, str]
 ) -> dict[str, Any]:
-    """Body for a flexible task block in 🤖 Planning. Our own id makes inserts idempotent."""
     return {
         "id": event_id,
         "summary": title,
         "start": {"dateTime": start.isoformat(), "timeZone": "Europe/Paris"},
         "end": {"dateTime": end.isoformat(), "timeZone": "Europe/Paris"},
-        "extendedProperties": {
-            "private": {
-                "managed_by": MANAGED_BY,
-                "task_id": str(task_id),
-                "locked": "false",
-                "kind": "task",
-            }
-        },
+        "extendedProperties": {"private": {"managed_by": MANAGED_BY, **private}},
     }
+
+
+def task_event(
+    event_id: str, task_id: int, title: str, start: datetime, end: datetime
+) -> dict[str, Any]:
+    """Body for a flexible task block in 🤖 Planning. Our own id makes inserts idempotent."""
+    private = {"task_id": str(task_id), "locked": "false", "kind": "task"}
+    return _event(event_id, title, start, end, private)
+
+
+def fixed_event(event_id: str, title: str, start: datetime, end: datetime) -> dict[str, Any]:
+    """Body for a fixed event in 📌 Fixe (appointment, shift): ours, but locked."""
+    return _event(event_id, title, start, end, {"locked": "true", "kind": "fixed"})
 
 
 def event_span(event: Mapping[str, Any]) -> tuple[datetime, datetime] | None:

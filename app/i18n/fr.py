@@ -2,6 +2,7 @@ from datetime import date, datetime
 
 from app.config import TZ
 from app.domain.models import ListItem, Task, TaskStatus
+from app.planner.plan import Routine
 
 START = "Bellan, à vostre service. Que puis-je faire pour Vostre Magnificence ?"
 HELP = (
@@ -11,7 +12,8 @@ HELP = (
     "↩️ Annuler défait tout le message. Pour corriger, réponds à mon message.\n\n"
     "/add [jour] [heure] [durée] titre : sans IA\n"
     "   ex. /add demain 18h 45m Courses (sans heure : backlog)\n"
-    "/today · /tomorrow : ton programme\n"
+    "/today · /tomorrow : ton programme (✅ / ❌ sous chaque tâche)\n"
+    "/routine : tes horaires (trajet, sommeil…), à changer en me l'écrivant\n"
     "/inbox · /backlog : tes tâches\n"
     "/lists · /list courses : tes listes\n"
     "/undo : annule la dernière action\n"
@@ -21,6 +23,7 @@ COMMANDS = {
     "add": "Ajouter une tâche (sans IA)",
     "today": "Programme du jour",
     "tomorrow": "Programme de demain",
+    "routine": "Ma routine",
     "inbox": "Inbox",
     "backlog": "Backlog",
     "lists": "Listes",
@@ -137,8 +140,12 @@ def answered(original: str, q: str, choice: str) -> str:
     return f"{original}\n\n(Ta question : {q} Ma réponse : {choice})"
 
 
+CORRECTION_MARK = "\n\nCorrection : "
+STRONG_NOTE = "🧠 Deux corrections : j'ai demandé à un modèle plus puissant.\n"
+
+
 def correction(original: str, fix: str) -> str:
-    return f"{original}\n\nCorrection : {fix}"
+    return f"{original}{CORRECTION_MARK}{fix}"
 
 
 def undone(text: str) -> str:
@@ -174,8 +181,8 @@ def dropped_line(title: str) -> str:
     return f"🗑️ Supprimé : {title}"
 
 
-def fixed_line(title: str, start: datetime, end: datetime) -> str:
-    return f"📌 {title} · {span(start, end)}"
+def fixed_line(title: str, start: datetime, end: datetime, weekly: bool = False) -> str:
+    return f"📌 {title} · {span(start, end)}{' · chaque semaine' if weekly else ''}"
 
 
 def items_line(name: str, items: list[str]) -> str:
@@ -213,3 +220,74 @@ def agenda(today: date, day: date, lines: list[str], todo: list[Task]) -> str:
     if todo:
         text += "\n\nÀ caser :\n" + "\n".join(f"• {t.title}" for t in todo)
     return text
+
+
+# --- planner (Phase 3) ---
+NO_ROOM = "\n   ⏳ Pas de place cette semaine, je le garde au chaud."
+DROP_BUTTON = "🗑️ Abandonner"
+REPLAN_BUTTON = "🔁 Replanifier"
+VALIDATE_BUTTON = "✅ Valider"
+NOTHING_CHANGED = "↩️ Rien n'a changé."
+BLOCK_TITLE = "⛔ Indisponible"
+ROUTINE_INVALID = (
+    "⚠️ Je n'ai pas pu enregistrer ça (valeur hors limites). Ex. : « 40 min de trajet »."
+)
+REASONS = ("⏱️ Pas le temps", "📍 Pas au bon endroit", "🪫 Pas d'énergie", "🐘 Trop gros")
+REASON_KEYS = ("time", "place", "energy", "too_big")
+
+
+def deleted_question(title: str) -> str:
+    return f"🗑️ Tu as retiré « {title} » de l'agenda. Je l'abandonne ou je le replace ?"
+
+
+def replaced_line(t: Task) -> str:
+    if t.start and t.end:
+        return f"🔁 Replacé : {t.title} · {span(t.start, t.end)}"
+    return f"⏳ {t.title} : pas de place cette semaine, je le garde au chaud."
+
+
+def routine_line(r: Routine) -> str:
+    return (
+        f"⚙️ Routine : trajet {r.commute_min} min · {r.sleep_hours:g} h de sommeil après un "
+        f"shift · nuits {r.sleep_from:%H:%M}–{r.sleep_to:%H:%M} · {r.max_tasks} tâches/jour max"
+    )
+
+
+def routine_text(r: Routine) -> str:
+    return (
+        f"{routine_line(r)}\n\n"
+        "Pour changer, écris-le-moi, ex. :\n"
+        "« 40 min de trajet, je dors 9h après le taf, sinon de 1h à 9h, max 4 tâches par jour »\n"
+        "Tes shifts : « je bosse lundi et mardi de 21h à 5h30 toutes les semaines »"
+    )
+
+
+def _moved(t: Task, before: datetime | None, after: datetime | None) -> str:
+    was = f"{before.astimezone(TZ):%H:%M}" if before else "?"
+    return f"↪️ {t.title} : {was} → {at(after) if after else 'plus tard'}"
+
+
+def change_preview(
+    start: datetime,
+    end: datetime,
+    moved: list[tuple[Task, datetime | None, datetime | None]],
+    kept: list[tuple[str, datetime]],
+) -> str:
+    lines = [f"🔄 Indisponible {span(start, end)}"]
+    lines += [_moved(t, a, b) for t, a, b in moved] or ["Rien à déplacer."]
+    lines += [f"⚠️ {title} à {when.astimezone(TZ):%H:%M} reste prévu." for title, when in kept]
+    return "\n".join(lines)
+
+
+def change_done(start: datetime, end: datetime, moved: list[Task]) -> str:
+    lines = [f"✅ C'est noté : indisponible {span(start, end)}"]
+    lines += [replaced_line(t) for t in moved]
+    return "\n".join(lines)
+
+
+def low_credit(balance: float) -> str:
+    return (
+        f"💳 Crédit OpenRouter bas : {balance:.2f} $ restants.\n"
+        "Il ne sert que quand Groq et les modèles gratuits sont épuisés. "
+        "Recharger : openrouter.ai/settings/credits"
+    )

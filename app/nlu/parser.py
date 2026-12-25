@@ -8,13 +8,23 @@ from pydantic import ValidationError
 
 from app.config import TZ
 from app.domain.when import resolve_when
-from app.nlu.actions import TOOL, Action, CreateFixedEvent, CreateTask, Submission, UpdateTask
+from app.nlu.actions import (
+    TOOL,
+    Action,
+    ChangeOfPlans,
+    CreateFixedEvent,
+    CreateTask,
+    Query,
+    Submission,
+    UpdateTask,
+)
 from app.nlu.llm_router import LLMRouter
 
 PROMPT = (Path(__file__).parent / "prompts" / "v1.md").read_text()
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 JOURS = ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
 OpenTask = tuple[int, str, datetime | date | None]
+DEADLINE_WORDS = ("avant", "d'ici", "d’ici", "dici", "au plus tard", "by ", "before", "deadline")
 
 
 class NotUnderstood(Exception):
@@ -40,20 +50,38 @@ def system_prompt(now: datetime, tasks: list[OpenTask], lists: list[str]) -> str
     )
 
 
+def is_deadline(a: CreateTask | UpdateTask) -> bool:
+    """The date words are a deadline: said so ("avant…"), or the LLM put its date there only."""
+    words = f" {(a.when or '').lower()} "
+    return any(w in words for w in DEADLINE_WORDS) or bool(a.deadline and not a.day and not a.start)
+
+
 def fix_dates(a: Action, now: datetime) -> Action:
     """Python reads Hugo's date words; the LLM's own date is only the fallback."""
-    if not isinstance(a, CreateTask | CreateFixedEvent | UpdateTask) or not a.when:
+    if not isinstance(a, CreateTask | CreateFixedEvent | UpdateTask | ChangeOfPlans | Query):
         return a
-    r = resolve_when(a.when, now)
+    r = resolve_when(a.when, now) if a.when else None
+    if r is None:
+        return a
+    if isinstance(a, Query):  # "qu'est-ce que j'ai mercredi ?"
+        return a.model_copy(
+            update={"day": r.astimezone(TZ).date() if isinstance(r, datetime) else r}
+        )
+    if isinstance(a, CreateTask | UpdateTask) and is_deadline(a):  # "avant le 15", "d'ici vendredi"
+        return a.model_copy(
+            update={"deadline": r.astimezone(TZ).date() if isinstance(r, datetime) else r}
+        )
     if isinstance(r, datetime):
         upd: dict[str, Any] = {"start": r}
-    elif r is not None and a.start:  # words had a day but no time: keep the LLM's time
+    elif a.start:  # words had a day but no time: keep the LLM's time
         upd = {"start": datetime.combine(r, a.start.astimezone(TZ).timetz())}
-    elif r is not None:
-        upd = {"day": r}
     else:
-        return a
-    if not isinstance(a, CreateFixedEvent):
+        upd = {"day": r}
+    if isinstance(a, CreateFixedEvent | ChangeOfPlans):
+        upd.pop("day", None)  # no such field: a day alone is ignored
+        if "start" not in upd:
+            return a
+    else:
         upd.setdefault("day", None)
     return a.model_copy(update=upd)
 

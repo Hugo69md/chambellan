@@ -41,12 +41,20 @@ class Task(Base):
     urgent: Mapped[bool] = mapped_column(default=False)
     important: Mapped[bool] = mapped_column(default=False)
     context: Mapped[str | None] = mapped_column(String(16))
+    # Phase 3 planner
+    pinned: Mapped[bool] = mapped_column(default=False)  # time set by the user: never moved
+    block_min: Mapped[int | None]  # length in the calendar (planner's or the user's edit)
+    not_before: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    postpone_count: Mapped[int] = mapped_column(default=0)
+    not_done_reason: Mapped[str | None] = mapped_column(String(16))
+    gcal_ok: Mapped[bool] = mapped_column(default=False)  # its event was written at least once
 
     @property
     def end(self) -> datetime | None:
         if self.start is None:
             return None
-        return self.start + timedelta(minutes=self.estimate_min or DEFAULT_TASK_MIN)
+        minutes = self.block_min or self.estimate_min or DEFAULT_TASK_MIN
+        return self.start.astimezone(UTC) + timedelta(minutes=minutes)  # UTC: DST-safe
 
 
 class ListItem(Base):

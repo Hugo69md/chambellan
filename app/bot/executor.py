@@ -4,14 +4,15 @@ The task row is the source of truth and `_sync` makes 🤖 Planning match it. Un
 the rows from the audit log, then syncs again (CLAUDE.md §5).
 """
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any
 from uuid import uuid4
 
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -23,15 +24,18 @@ from app.i18n import fr
 from app.nlu.actions import (
     Action,
     AddListItem,
+    ChangeOfPlans,
     CompleteTask,
     CreateFixedEvent,
     CreateTask,
     DeleteTask,
     Query,
     RemoveFromList,
+    SetRoutine,
     UpdateTask,
 )
 from app.nlu.parser import OpenTask
+from app.planner.plan import Routine
 
 log = structlog.get_logger()
 Db = sessionmaker[Session]
@@ -39,7 +43,10 @@ Db = sessionmaker[Session]
 IN_CALENDAR = {TaskStatus.planned, TaskStatus.in_progress, TaskStatus.done}
 UNPLANNED = {TaskStatus.inbox, TaskStatus.backlog, TaskStatus.someday}
 OPEN = [TaskStatus.inbox, TaskStatus.backlog, TaskStatus.planned, TaskStatus.in_progress]
-SNAP = ("title", "status", "start", "day", "deadline", "estimate_min", "urgent", "important")
+SNAP = (
+    *("title", "status", "start", "day", "deadline", "estimate_min", "urgent", "important"),
+    *("pinned", "block_min", "not_before", "postpone_count", "not_done_reason"),
+)
 EVENT_MIN = 60
 
 
@@ -54,7 +61,7 @@ def snap(t: Task) -> dict[str, Any]:
 def restore(t: Task, before: dict[str, Any]) -> None:
     """Back to a snapshot. The event id is left alone: `_sync` handles the calendar."""
     for f, v in before.items():
-        if v is not None and f == "start":
+        if v is not None and f in ("start", "not_before"):
             v = datetime.fromisoformat(v)
         elif v is not None and f in ("day", "deadline"):
             v = date.fromisoformat(v)
@@ -73,6 +80,7 @@ class Outcome:
     lines: list[str | None] = field(default_factory=list)  # one per action, None for queries
     ids: list[int | None] = field(default_factory=list)  # task id per action, if any
     queries: list[Query] = field(default_factory=list)
+    plans: list[ChangeOfPlans] = field(default_factory=list)  # previewed, applied on ✅
     changed: bool = False
 
 
@@ -80,6 +88,8 @@ class Executor:
     def __init__(self, db: Db, gcal: GCal | None) -> None:
         self.db = db
         self.gcal = gcal
+        self.plan_lock = asyncio.Lock()  # one replan at a time (messages + the 10-min loop)
+        self.pending_deleted: list[int] = []  # deleted by hand, question not sent yet
 
     # --- applying ---------------------------------------------------------------------
 
@@ -97,6 +107,8 @@ class Executor:
             line, tid = None, None
             if isinstance(a, Query):
                 out.queries.append(a)
+            elif isinstance(a, ChangeOfPlans):
+                out.plans.append(a)
             elif isinstance(a, CreateTask):
                 line, tid = await self._create_task(out.batch_id, a, via, source)
             elif isinstance(a, CreateFixedEvent):
@@ -105,6 +117,8 @@ class Executor:
                 line = self._add_items(out.batch_id, a, source)
             elif isinstance(a, RemoveFromList):
                 line = self._remove_items(out.batch_id, a, source)
+            elif isinstance(a, SetRoutine):
+                line = self._set_routine(out.batch_id, a, source)
             elif isinstance(a, CompleteTask):
                 line, tid = await self._change(out.batch_id, a.task_id, a, source, _done)
             elif isinstance(a, DeleteTask):
@@ -172,6 +186,7 @@ class Executor:
                 status=status,
                 created_via=via,
                 start=a.start,
+                pinned=a.start is not None,
                 day=None if a.start else a.day,
                 deadline=a.deadline,
                 estimate_min=a.duration_min,
@@ -188,21 +203,23 @@ class Executor:
     async def _create_fixed(
         self, bid: int, a: CreateFixedEvent, via: str, source: str
     ) -> tuple[str, int | None]:
-        end = a.start + timedelta(minutes=a.duration_min or EVENT_MIN)
+        end = a.end()
         eid = uuid4().hex
         try:
             if self.gcal is None or self.gcal.fixe_id is None:
                 raise RuntimeError("📌 Fixe not configured")
-            await self.gcal.insert(fixed_event(eid, a.title, a.start, end), self.gcal.fixe_id)
+            body = fixed_event(eid, a.title, a.start, end, weekly=a.weekly)
+            await self.gcal.insert(body, self.gcal.fixe_id)
         except Exception:
             # Kept as a task so nothing is lost; its line says it isn't in the calendar.
             log.exception("gcal_fixed_failed")
-            task = CreateTask(title=a.title, start=a.start, duration_min=a.duration_min)
+            minutes = int((end.timestamp() - a.start.timestamp()) // 60)  # real minutes (DST)
+            task = CreateTask(title=a.title, start=a.start, duration_min=minutes)
             return await self._create_task(bid, task, via, source)
         with self.db.begin() as s:
             after = {"title": a.title, "start": a.start.isoformat()}
             self._audit(s, bid, source, "fixed_event", eid, a, None, after)
-        return fr.fixed_line(a.title, a.start, end), None
+        return fr.fixed_line(a.title, a.start, end, a.weekly), None
 
     def _add_items(self, bid: int, a: AddListItem, source: str) -> str:
         name = list_key(a.list_name)
@@ -234,6 +251,21 @@ class Executor:
                 self._audit(s, bid, source, "list_item", i.id, a, before, None)
                 s.delete(i)
         return fr.removed_line(name, texts, whole=not wanted)
+
+    def routine(self) -> Routine:
+        return Routine.model_validate(self.setting("routine") or {})
+
+    def _set_routine(self, bid: int, a: SetRoutine, source: str) -> str:
+        before = self.setting("routine")
+        new = a.model_dump(exclude={"type"}, exclude_none=True, mode="json")
+        try:
+            r = Routine.model_validate({**self.routine().model_dump(mode="json"), **new})
+        except ValidationError:
+            return fr.ROUTINE_INVALID
+        with self.db.begin() as s:
+            s.merge(Setting(key="routine", value=r.model_dump(mode="json")))
+            self._audit(s, bid, source, "setting", "routine", a, {"value": before}, None)
+        return fr.routine_line(r)
 
     async def _change(
         self,
@@ -271,13 +303,15 @@ class Executor:
                 return False
             eid = t.gcal_event_id or uuid4().hex
             if t.gcal_event_id is None:  # saved before the call, so a retry reuses it
-                self._set(task_id, gcal_event_id=eid)
+                self._set(task_id, gcal_event_id=eid, gcal_ok=False)
             await self.gcal.upsert(task_event(eid, t.id, t.title, t.start.astimezone(TZ), t.end))
+            if not t.gcal_ok:
+                self._set(task_id, gcal_ok=True)
         elif t.gcal_event_id:
             if self.gcal is None:
                 return False
             await self.gcal.delete_ours(t.gcal_event_id)
-            self._set(task_id, gcal_event_id=None)
+            self._set(task_id, gcal_event_id=None, gcal_ok=False)
         return True
 
     async def _sync_safe(self, task_id: int) -> bool:
@@ -320,6 +354,13 @@ class Executor:
                     s.execute(delete(ListItem).where(ListItem.id == iid))
                 elif s.get(ListItem, iid) is None:  # removed: put it back
                     s.add(ListItem(id=iid, **row.before))
+        elif row.entity == "setting":
+            with self.db.begin() as s:
+                old = (row.before or {}).get("value")
+                if old is None:
+                    s.execute(delete(Setting).where(Setting.key == row.entity_id))
+                else:
+                    s.merge(Setting(key=row.entity_id, value=old))
         elif row.entity == "fixed_event":
             if self.gcal and self.gcal.fixe_id:
                 await self.gcal.delete_ours(row.entity_id, self.gcal.fixe_id)
@@ -341,9 +382,9 @@ class Executor:
             await self._sync(t.id)
 
     def last_batch(self) -> Batch | None:
-        """The newest batch that changed something and isn't undone yet (for /undo)."""
+        """The newest batch of the user's that isn't undone yet (for /undo): not the planner's."""
         with self.db() as s:
-            changed = select(AuditLog.batch_id)
+            changed = select(AuditLog.batch_id).where(AuditLog.source.in_(["user", "llm"]))
             return s.scalars(
                 select(Batch)
                 .where(Batch.undone.is_(False), Batch.id.in_(changed))
@@ -358,6 +399,97 @@ class Executor:
     def set_reply(self, batch_id: int, msg_id: int) -> None:
         with self.db.begin() as s:
             s.execute(update(Batch).where(Batch.id == batch_id).values(reply_msg_id=msg_id))
+
+    # --- planner ------------------------------------------------------------------------
+
+    def plannable(self) -> list[Task]:
+        """Tasks the planner places or must avoid (pinned ones)."""
+        with self.db() as s:
+            q = select(Task).where(Task.status.in_([TaskStatus.backlog, TaskStatus.planned]))
+            return list(s.scalars(q).all())
+
+    def in_calendar_between(self, lo: datetime, hi: datetime) -> list[Task]:
+        with self.db() as s:
+            q = select(Task).where(
+                Task.status.in_([TaskStatus.planned, TaskStatus.in_progress]),
+                Task.gcal_event_id.is_not(None),
+                Task.start >= lo,
+                Task.start < hi,
+            )
+            return list(s.scalars(q).all())
+
+    async def place(self, got: dict[int, datetime | None], minutes: dict[int, int]) -> list[int]:
+        """Apply the planner's output (audited as one 'planner' batch). Returns what changed."""
+        changed: list[int] = []
+        bid: int | None = None
+        for tid, start in got.items():
+            with self.db.begin() as s:
+                t = s.get(Task, tid)
+                if t is None or t.pinned:
+                    continue
+                block = minutes[tid] if start else None
+                if t.start == start and (start is None or t.block_min == block):
+                    continue
+                if bid is None:
+                    bid = self._new_batch("(planner)")
+                before = snap(t)
+                t.start, t.block_min = start, block
+                t.status = TaskStatus.planned if start else TaskStatus.backlog
+                self._audit(s, bid, "planner", "task", t.id, None, before, snap(t))
+            changed.append(tid)
+            await self._sync_safe(tid)
+        return changed
+
+    def user_moved(self, task_id: int, start: datetime, end: datetime) -> None:
+        """Hugo moved our event in his calendar app: keep his time, never move it again."""
+        minutes = max(5, int((end - start).total_seconds() // 60))
+        self._sync_edit(task_id, start=start, block_min=minutes, pinned=True)
+
+    def user_deleted(self, task_id: int) -> None:
+        """Our event was deleted by hand: out of the planner until they say (inbox + question)."""
+        self._sync_edit(
+            task_id,
+            status=TaskStatus.inbox,
+            start=None,
+            pinned=False,
+            gcal_event_id=None,
+            gcal_ok=False,
+        )
+
+    def _sync_edit(self, task_id: int, **values: Any) -> None:
+        bid = self._new_batch("(calendar edit)")
+        with self.db.begin() as s:
+            t = s.get(Task, task_id)
+            if t is None:
+                return
+            before = snap(t)
+            for k, v in values.items():
+                setattr(t, k, v)
+            self._audit(s, bid, "sync", "task", t.id, None, before, snap(t))
+
+    async def requeue(self, task_id: int) -> int | None:
+        """Back to the planner (e.g. 'replan it' after deleting its event)."""
+        bid = self._new_batch("(requeue)")
+
+        def mutate(t: Task) -> None:
+            t.status, t.start, t.pinned = TaskStatus.backlog, None, False
+
+        _, tid = await self._change(bid, task_id, None, "user", mutate)
+        return bid if tid else None
+
+    async def not_done(self, task_id: int, reason: str, now: datetime) -> int | None:
+        """❌ Pas fait: free its slot, replan it later. Returns the batch (for undo)."""
+        bid = self._new_batch(f"(not done: {reason})")
+
+        def mutate(t: Task) -> None:
+            t.not_before = max(now, t.end or now)
+            t.postpone_count += 1
+            t.not_done_reason = reason
+            t.start, t.block_min, t.pinned = None, None, False
+            t.status = TaskStatus.backlog
+
+        _, tid = await self._change(bid, task_id, None, "user", mutate)
+        return bid if tid else None
 
     # --- reads --------------------------------------------------------------------------
 
@@ -383,6 +515,10 @@ class Executor:
     def get_task(self, task_id: int) -> Task | None:
         with self.db() as s:
             return s.get(Task, task_id)
+
+    def get_tasks(self, ids: list[int]) -> dict[int, Task]:
+        with self.db() as s:
+            return {t.id: t for t in s.scalars(select(Task).where(Task.id.in_(ids))).all()}
 
     def open_tasks(self, limit: int = 30) -> list[OpenTask]:
         """Minimum context for the LLM: the newest open tasks (CLAUDE.md §8 privacy)."""
@@ -453,11 +589,15 @@ def _update(a: UpdateTask) -> Callable[[Task], None]:
         if a.deadline:
             t.deadline = a.deadline
         if a.start:
-            t.start, t.day = a.start, None
-        elif a.day and t.start:  # same time, other day
+            t.start, t.day, t.pinned, t.block_min = a.start, None, True, None
+        elif a.day and t.start and t.pinned:  # same time, other day
             t.start = datetime.combine(a.day, t.start.astimezone(TZ).time(), TZ)
-        elif a.day:
-            t.day = a.day
+        elif a.day:  # the planner finds a time that day
+            t.day, t.start = a.day, None
+            if t.status == TaskStatus.planned:
+                t.status = TaskStatus.backlog
+        if a.duration_min:
+            t.block_min = None  # recomputed from the new estimate
         if t.start and t.status in UNPLANNED:
             t.status = TaskStatus.planned
 

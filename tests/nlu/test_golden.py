@@ -7,7 +7,7 @@ CI only checks the file. Against the live providers (uses ~50 requests, paced fo
 import asyncio
 import json
 import os
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,7 @@ import pytest
 
 from app.config import TZ, Settings
 from app.nlu.actions import TOOL, Action
-from app.nlu.llm_router import router_from_settings
+from app.nlu.llm_router import AllProvidersDown, router_from_settings
 from app.nlu.parser import understand
 
 GOLDEN = json.loads((Path(__file__).parent / "golden" / "cases.json").read_text())
@@ -28,6 +28,8 @@ def _value(a: Action, key: str) -> Any:
         return f"{v.astimezone(TZ):%Y-%m-%dT%H:%M}"
     if isinstance(v, date):
         return v.isoformat()
+    if isinstance(v, time):
+        return f"{v:%H:%M}"
     return v
 
 
@@ -72,12 +74,17 @@ async def test_golden_live() -> None:
     now = datetime.fromisoformat(GOLDEN["now"]).replace(tzinfo=TZ)
     tasks = [(i, title, None) for i, title in GOLDEN["tasks"]]
     failed = []
-    for case in GOLDEN["cases"]:
-        actions = await understand(router, case["text"], now, tasks, GOLDEN["lists"])
+    for i, case in enumerate(GOLDEN["cases"]):
+        if i:  # Groq 120b: 10 req/min and 8K tokens/min (~1.35K per call): one call per ~10 s
+            await asyncio.sleep(float(os.environ.get("GOLDEN_SLEEP", "10")))
+        try:
+            actions = await understand(router, case["text"], now, tasks, GOLDEN["lists"])
+        except AllProvidersDown:  # a provider hiccup counts as a miss, the run goes on
+            failed.append(f"{case['text']}\n    got: all providers down")
+            continue
         if not passes(actions, case["expect"]):
             got = [a.model_dump(exclude_defaults=True, mode="json") for a in actions]
             failed.append(f"{case['text']}\n    got {got}")
-        await asyncio.sleep(float(os.environ.get("GOLDEN_SLEEP", "6.5")))  # Groq: 10 req/min
     n = len(GOLDEN["cases"])
     print(f"\n{n - len(failed)}/{n} passed\n" + "\n".join(failed))
     assert len(failed) <= n // 10

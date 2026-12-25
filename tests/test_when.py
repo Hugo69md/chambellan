@@ -16,6 +16,12 @@ def at(s: str) -> datetime:
     ("words", "expected"),
     [
         ("vendredi 10h", at("2026-12-25T10:00")),  # the LLM said Wednesday here
+        ("tous les mercredis de 14h à 15h30", at("2026-12-23T14:00")),  # the LLM said Monday
+        ("lundi de 21h à 5h30", at("2026-12-21T21:00")),  # a range: its start
+        ("mardi 21h-5h30", at("2026-12-22T21:00")),
+        ("chaque jeudi", date(2026, 12, 24)),
+        ("jusqu'à 17h", None),  # an end, not a start: the LLM's start (now) stands
+        ("mars", None),  # March, not "mar" + s
         ("réunion vendredi 14h", None),  # a word we don't know: LLM decides
         ("lundi vers 9h", at("2026-12-21T09:00")),
         ("lundi à 9h30", at("2026-12-21T09:30")),

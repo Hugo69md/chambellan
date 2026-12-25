@@ -87,6 +87,22 @@ class GCal:
 
         await self._run(call)
 
+    async def get(self, event_id: str) -> dict[str, Any] | None:
+        """One 🤖 Planning event, None if it's gone (deleted, cancelled)."""
+
+        def call() -> dict[str, Any] | None:
+            try:
+                ev: dict[str, Any] = (
+                    self._svc.events().get(calendarId=self.planning_id, eventId=event_id).execute()
+                )
+            except HttpError as e:
+                if e.resp.status in (404, 410):
+                    return None
+                raise
+            return None if ev.get("status") == "cancelled" else ev
+
+        return await self._run(call)
+
     async def events_between(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
         def call() -> list[dict[str, Any]]:
             items: list[dict[str, Any]] = []

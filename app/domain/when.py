@@ -34,8 +34,18 @@ MONTHS = {
 FILLER = {
     "le", "la", "l'", "à", "a", "au", "vers", "at", "around", "on", "the", "de", "du", "ce",
     "cet", "cette", "this", "et", "and", "avant", "before", "by", "d'ici", "pour", "matin",
-    "morning", "h",
+    "morning", "h", "tous", "toutes", "les", "chaque", "every",
 }  # fmt: skip
+# "tous les mercredis": the next one. Full names only ("mars" is March, not "mar" + s).
+PLURALS = {
+    d + "s"
+    for d in ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+              "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+}  # fmt: skip
+# "de 14h à 15h30", "21h-5h30": the start is what we date; the end is the caller's business.
+RANGE = re.compile(
+    r"(\d{1,2}\s*h\s*\d{0,2}|\d{1,2}:\d{2})\s*(?:-|–|à|a|au|to)\s*\d{1,2}\s*(?:h\s*\d{0,2}|:\d{2})"
+)
 AT_WORDS = {"à", "a", "vers", "at", "around"}
 LATER = {"soir", "tonight", "evening", "après-midi", "apres-midi", "aprem", "afternoon"}
 AMBIGUOUS = {"prochain", "prochaine", "next", "suivant", "suivante"}
@@ -76,7 +86,8 @@ def _next_dom(day: int, today: date) -> date | None:
 
 
 def resolve_when(words: str, now: datetime) -> datetime | date | None:
-    toks = [t.strip(".,;!?()") for t in words.lower().replace("’", "'").split()]
+    text = RANGE.sub(r"\1", words.lower().replace("’", "'"))
+    toks = [t[:-1] if t in PLURALS else t for t in (t.strip(".,;!?()") for t in text.split())]
     today = now.date()
     day: date | None = None
     weekday = False  # the day came from a weekday name

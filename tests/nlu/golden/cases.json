@@ -107,6 +107,20 @@
       {"type": "remove_from_list", "list_name": "courses", "items": ["savon"]}]},
     {"text": "j'ai acheté les vis", "expect": [
       {"type": "remove_from_list", "items": ["vis"]}]},
+    {"text": "je bosse lundi et mardi de 21h à 5h30", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-21T21:00"},
+      {"type": "create_fixed_event", "start": "2026-12-22T21:00"}]},
+    {"text": "cours de maths tous les mercredis de 14h à 15h30", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-23T14:00", "weekly": true}]},
+    {"text": "j'ai 40 min de trajet et je dors 9h après le taf", "expect": [
+      {"type": "set_routine", "commute_min": 40, "sleep_hours": 9}]},
+    {"text": "les jours off je dors de 1h à 9h, et pas plus de 4 tâches par jour", "expect": [
+      {"type": "set_routine", "sleep_from": "01:00", "sleep_to": "09:00", "max_tasks": 4}]},
+    {"text": "imprévu, je dois partir jusqu'à 17h", "expect": [
+      {"type": "change_of_plans", "end_time": "17:00"}]},
+    {"text": "annule cet après-midi, changement de programme", "expect": [
+      {"type": "change_of_plans"}]},
+    {"text": "c'est quoi ma routine ?", "expect": [{"type": "query", "kind": "routine"}]},
     {"text": "asdfgh", "expect": [{"type": "clarify"}]},
     {"text": "le truc là", "expect": [{"type": "clarify"}]}
   ]

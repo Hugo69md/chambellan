@@ -4,7 +4,7 @@ ponytail: Phase 2 subset. ChangeOfPlans/SetDND/SetLocation/AddNote arrive with t
 they drive (Phases 3-5).
 """
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -47,12 +47,28 @@ class CreateTask(_Action):
     someday: bool = False
 
 
+def _until(start: datetime, end_time: time) -> datetime:
+    """The first `end_time` after `start` (21:00 → 05:30 is the next morning). DST-safe."""
+    local = start.astimezone(TZ)
+    end = datetime.combine(local.date(), end_time, TZ)
+    return end if end > local else datetime.combine(local.date() + timedelta(days=1), end_time, TZ)
+
+
 class CreateFixedEvent(_Action):
     type: Literal["create_fixed_event"] = "create_fixed_event"
     title: str = Field(min_length=1)
     start: Local
     when: str | None = None
     duration_min: Minutes | None = None
+    end_time: time | None = None
+    weekly: bool = False
+
+    def end(self) -> datetime:
+        if self.end_time:
+            return _until(self.start, self.end_time)
+        # In UTC: aware + timedelta is wall-clock arithmetic, an hour off on DST nights.
+        later = self.start.astimezone(UTC) + timedelta(minutes=self.duration_min or 60)
+        return later.astimezone(TZ)
 
 
 class AddListItem(_Action):
@@ -88,10 +104,32 @@ class UpdateTask(_Action):
     deadline: date | None = None
 
 
+class SetRoutine(_Action):
+    type: Literal["set_routine"] = "set_routine"
+    commute_min: int | None = None
+    sleep_hours: float | None = None
+    sleep_from: time | None = None
+    sleep_to: time | None = None
+    max_tasks: int | None = None
+
+
+class ChangeOfPlans(_Action):
+    """Unavailable from start to end_time: the planner moves what's in the way (after ✅)."""
+
+    type: Literal["change_of_plans"] = "change_of_plans"
+    start: Local
+    when: str | None = None
+    end_time: time
+
+    def end(self) -> datetime:
+        return _until(self.start, self.end_time)
+
+
 class Query(_Action):
     type: Literal["query"] = "query"
-    kind: Literal["agenda", "inbox", "backlog", "list"]
+    kind: Literal["agenda", "inbox", "backlog", "list", "routine"]
     day: date | None = None  # agenda: None means today
+    when: str | None = None
     list_name: str | None = None
 
 
@@ -109,6 +147,8 @@ Action = Annotated[
     | CompleteTask
     | DeleteTask
     | UpdateTask
+    | SetRoutine
+    | ChangeOfPlans
     | Query
     | Clarify,
     Field(discriminator="type"),
@@ -147,6 +187,8 @@ TOOL: dict[str, Any] = {
                                     "complete_task",
                                     "delete_task",
                                     "update_task",
+                                    "set_routine",
+                                    "change_of_plans",
                                     "query",
                                     "clarify",
                                 ]
@@ -156,6 +198,8 @@ TOOL: dict[str, Any] = {
                             "day": _s("YYYY-MM-DD, a day without a time"),
                             "when": _s("date/time words copied from the message"),
                             "duration_min": {"type": "integer"},
+                            "end_time": _s("HH:MM"),
+                            "weekly": {"type": "boolean"},
                             "deadline": _s("YYYY-MM-DD"),
                             "urgent": {"type": "boolean"},
                             "important": {"type": "boolean"},
@@ -164,7 +208,12 @@ TOOL: dict[str, Any] = {
                             "list_name": _s(),
                             "items": {"type": "array", "items": _s()},
                             "task_id": {"type": "integer"},
-                            "kind": _s(enum=["agenda", "inbox", "backlog", "list"]),
+                            "kind": _s(enum=["agenda", "inbox", "backlog", "list", "routine"]),
+                            "commute_min": {"type": "integer"},
+                            "sleep_hours": {"type": "number"},
+                            "sleep_from": _s("HH:MM"),
+                            "sleep_to": _s("HH:MM"),
+                            "max_tasks": {"type": "integer"},
                             "question": _s(),
                             "options": {"type": "array", "items": _s()},
                         },

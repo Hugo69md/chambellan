@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import openai
 import structlog
 from openai import AsyncOpenAI
@@ -26,6 +27,7 @@ class Provider:
     client: Any  # AsyncOpenAI; Any so tests can pass a fake
     model: str
     extra: dict[str, Any] = field(default_factory=dict)
+    tool_choice: str = "required"  # "auto" for models that refuse a forced tool (Claude 5.x)
     down_until: float = 0.0
     calls: int = 0  # since start, for /status later
 
@@ -40,6 +42,8 @@ def _pause_s(err: openai.APIError) -> int:
             return 60
     if status == 400:  # this request was bad (e.g. malformed tool call), not the provider
         return 0
+    if status == 402:  # out of credit: won't fix itself in a minute
+        return 3600
     return 60  # down, timeout, auth
 
 
@@ -59,13 +63,18 @@ class LLMRouter:
                     model=p.model,
                     messages=messages,
                     tools=tools,
-                    tool_choice="required",
+                    tool_choice=p.tool_choice,
                     temperature=0.1,
                     extra_body=p.extra or None,
                 )
             except openai.APIError as e:
                 p.down_until = time.monotonic() + _pause_s(e)
-                log.warning("llm_failed", provider=p.name, status=getattr(e, "status_code", None))
+                log.warning(  # code only (e.g. tool_use_failed): never message content
+                    "llm_failed",
+                    provider=p.name,
+                    status=getattr(e, "status_code", None),
+                    code=getattr(e, "code", None),
+                )
                 continue
             if not resp.choices:  # OpenRouter can answer 200 with an error and no choices
                 log.warning("llm_empty", provider=p.name)
@@ -97,7 +106,41 @@ def router_from_settings(s: Settings) -> LLMRouter | None:
         providers.append(Provider("groq-20b", groq, "openai/gpt-oss-20b", low))
     if s.openrouter_api_key and s.openrouter_models:
         client = _client(s.openrouter_api_key.get_secret_value(), OPENROUTER_URL, 30)
-        models = s.openrouter_models
+        models = s.openrouter_models[:3]  # OpenRouter refuses more (400)
         providers.append(Provider("openrouter", client, models[0], {"models": models}))
+        if s.openrouter_paid_model:  # only once everything free is down or capped
+            effort = {"reasoning": {"effort": "low"}}  # OpenRouter's name for it
+            providers.append(Provider("openrouter-paid", client, s.openrouter_paid_model, effort))
     # ponytail: Ollama Cloud (CLAUDE.md §4) is one more Provider once Hugo has a key.
     return LLMRouter(providers) if providers else None
+
+
+def strong_router(s: Settings, usual: LLMRouter | None) -> LLMRouter | None:
+    """The stronger model first, then the usual chain if it fails."""
+    if not (s.openrouter_api_key and s.strong_model):
+        return None
+    client = _client(s.openrouter_api_key.get_secret_value(), OPENROUTER_URL, 60)
+    # The prompt says "always call submit"; a text answer gets the parser's repair retry.
+    strong = Provider("strong", client, s.strong_model, tool_choice="auto")
+    return LLMRouter([strong, *(usual.providers if usual else [])])
+
+
+async def openrouter_credit(key: str) -> tuple[float, float] | None:
+    """(purchased, used) in $, None if OpenRouter can't be reached."""
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.get(
+                f"{OPENROUTER_URL}/credits", headers={"Authorization": f"Bearer {key}"}
+            )
+            r.raise_for_status()
+            data = r.json()["data"]
+            return float(data["total_credits"]), float(data["total_usage"])
+    except (httpx.HTTPError, KeyError, ValueError):
+        log.warning("openrouter_credit_failed")
+        return None
+
+
+def low_balance(purchased: float, used: float, threshold: float) -> float | None:
+    """The balance if it's worth a warning. Never before the first purchase (0 $ is normal)."""
+    balance = purchased - used
+    return balance if purchased > 0 and balance < threshold else None

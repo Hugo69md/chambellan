@@ -81,6 +81,35 @@ async def test_python_decides_the_date_from_the_words() -> None:
     assert got[3].day == date(2026, 12, 26)  # type: ignore[union-attr]  (unsure: LLM's)
 
 
+async def test_deadline_words_go_to_the_deadline() -> None:
+    sub = {
+        "actions": [
+            {**_t("avant le 15 janvier"), "deadline": "2026-01-15"},  # LLM: wrong year
+            {**_t("vendredi"), "deadline": "2026-12-23"},  # LLM: wrong weekday, no "avant"
+            _t("d'ici lundi"),
+            _t("vendredi"),  # a plain day stays a day
+        ]
+    }
+    got: Any = await understand(FakeRouter(call(sub)), "…", SAT, [], [])  # type: ignore[arg-type]
+    assert [g.deadline for g in got[:3]] == [
+        date(2027, 1, 15),
+        date(2026, 12, 25),
+        date(2026, 12, 21),
+    ]
+    assert all(g.day is None and g.start is None for g in got[:3])
+    assert got[3].day == date(2026, 12, 25) and got[3].deadline is None
+
+
+async def test_agenda_questions_get_the_python_date() -> None:
+    q = {"actions": [{"type": "query", "kind": "agenda", "day": "2026-12-22", "when": "mercredi"}]}
+    got: Any = await understand(FakeRouter(call(q)), "…", SAT, [], [])  # type: ignore[arg-type]
+    assert got[0].day == date(2026, 12, 23)  # the LLM said Tuesday
+
+
+def _t(when: str) -> dict[str, str]:
+    return {"type": "create_task", "title": "X", "when": when}
+
+
 async def test_one_repair_retry_then_not_understood() -> None:
     ok = {"actions": [{"type": "add_list_item", "items": ["savon"]}]}
     router: Any = FakeRouter(call({"actions": [{"type": "fly"}]}), call(ok))
@@ -127,3 +156,60 @@ async def test_all_down_raises() -> None:
     )
     with pytest.raises(AllProvidersDown):
         await r.chat([], [])
+
+
+def test_provider_order_free_first_paid_last() -> None:
+    from app.config import Settings
+    from app.nlu.llm_router import router_from_settings
+
+    s = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        telegram_token="x",  # type: ignore[arg-type]
+        telegram_user_id=1,
+        groq_api_key="g",  # type: ignore[arg-type]
+        openrouter_api_key="o",  # type: ignore[arg-type]
+        openrouter_models=["a:free", "b:free", "c:free", "d:free"],
+    )
+    r = router_from_settings(s)
+    assert r is not None
+    names = [p.name for p in r.providers]
+    assert names == ["groq-120b", "groq-20b", "openrouter", "openrouter-paid"]
+    assert r.providers[2].extra == {"models": ["a:free", "b:free", "c:free"]}  # 3 max
+    assert r.providers[3].model == "openai/gpt-oss-120b"
+
+
+async def test_out_of_credit_rests_an_hour() -> None:
+    resp = httpx.Response(402, request=httpx.Request("POST", "http://x"))
+    broke = FakeClient(openai.APIStatusError("no credit", response=resp, body=None))
+    r = LLMRouter([Provider("paid", broke, "m"), Provider("b", FakeClient("ok"), "m")])
+    assert await r.chat([], []) == "ok"
+    assert r.providers[0].down_until > __import__("time").monotonic() + 3000
+
+
+def test_low_balance_alert_rule() -> None:
+    from app.nlu.llm_router import low_balance
+
+    assert low_balance(0, 0, 1.0) is None  # nothing bought yet: no nagging
+    assert low_balance(10, 2, 1.0) is None
+    assert low_balance(10, 9.4, 1.0) == pytest.approx(0.6)
+
+
+def test_stronger_model_from_the_second_correction() -> None:
+    from app.bot.handlers import pick_llm
+    from app.i18n import fr
+    from app.nlu.llm_router import strong_router
+
+    usual = LLMRouter([Provider("groq", FakeClient("x"), "m")])
+    s = SimpleNamespace(openrouter_api_key=SimpleNamespace(get_secret_value=lambda: "k"),
+                        strong_model="big/model")  # fmt: skip
+    strong = strong_router(s, usual)  # type: ignore[arg-type]
+    assert strong is not None
+    assert [p.name for p in strong.providers] == ["strong", "groq"]  # usual chain behind it
+    assert strong.providers[0].tool_choice == "auto"  # Claude 5.x refuses a forced tool (400)
+
+    once = fr.correction("dentiste vendredi", "non, jeudi")
+    twice = fr.correction(once, "non, jeudi 10h")
+    assert pick_llm("dentiste vendredi", usual, strong) == (usual, "")
+    assert pick_llm(once, usual, strong) == (usual, "")
+    assert pick_llm(twice, usual, strong) == (strong, fr.STRONG_NOTE)
+    assert pick_llm(twice, usual, None) == (usual, "")  # off: the usual chain

@@ -18,22 +18,31 @@ from aiogram.types import (
 )
 from aiogram.utils.chat_action import ChatActionSender
 
-from app.bot.executor import Executor
+from app.bot import planning
+from app.bot.executor import Executor, Outcome
 from app.config import TZ
 from app.domain.models import TaskStatus
 from app.domain.parse_add import parse_add
-from app.gcal.mapping import event_span
+from app.gcal.mapping import event_span, task_id_of
 from app.i18n import fr
-from app.nlu.actions import Clarify, CreateTask, Query
+from app.nlu.actions import (
+    ChangeOfPlans,
+    Clarify,
+    CompleteTask,
+    CreateFixedEvent,
+    CreateTask,
+    DeleteTask,
+    Query,
+)
 from app.nlu.llm_router import AllProvidersDown, LLMRouter
 from app.nlu.parser import NotUnderstood, understand
+from app.planner.plan import HORIZON_DAYS
 from app.stt.groq import transcribe
 
 log = structlog.get_logger()
 router = Router()
-# (user id, task id): question placeholders being answered (double taps). Task ids are per
-# user DB, so the user id is part of the key.
-_busy: set[tuple[int, int]] = set()
+# Callbacks being handled (double taps). Ids are per user DB, so the user id is in the key.
+_busy: set[tuple[object, ...]] = set()
 
 
 class UndoCb(CallbackData, prefix="ub"):
@@ -55,6 +64,30 @@ class CheckCb(CallbackData, prefix="ck"):
 
 class ClearCb(CallbackData, prefix="cl"):
     list_name: str
+
+
+class DoneCb(CallbackData, prefix="dn"):
+    task_id: int
+
+
+class NotDoneCb(CallbackData, prefix="nd"):
+    task_id: int
+
+
+class ReasonCb(CallbackData, prefix="rs"):
+    task_id: int
+    i: int
+
+
+class DeletedCb(CallbackData, prefix="dl"):
+    task_id: int
+    keep: bool
+
+
+class ChangeCb(CallbackData, prefix="cp"):
+    go: bool
+    start: int  # epoch minutes: stateless, survives a restart
+    end: int
 
 
 Rows = list[list[InlineKeyboardButton]]
@@ -132,6 +165,8 @@ async def handle(
         )
 
     out = await ex.apply(actions, text, via=via, drop=drop)
+    if out.changed:
+        await replan_into(bot, chat_id, ex, out)
     lines = [line for line in out.lines if line]
     if lines:
         rows = [batch_row(out.batch_id)] if out.changed else []
@@ -141,6 +176,48 @@ async def handle(
         await send(bot, chat_id, prefix.strip(), [], reply_to)
     for q in out.queries:
         await answer_query(bot, chat_id, ex, q)
+    for c in out.plans:
+        await propose_change(bot, chat_id, ex, c)
+
+
+async def replan_into(bot: Bot, chat_id: int, ex: Executor, out: Outcome) -> None:
+    """Replan, then show where the planner put this message's tasks."""
+    rp = await planning.replan(ex)
+    await report(bot, chat_id, ex, rp)
+    horizon = datetime.now(TZ).date() + timedelta(days=HORIZON_DAYS)
+    for i, tid in enumerate(out.ids):
+        if tid is None or (tid not in rp.changed and tid not in rp.unplaced):
+            continue
+        t = ex.get_task(tid)
+        if t is None or t.status in (TaskStatus.done, TaskStatus.dropped):
+            continue
+        no_room = t.start is None and (t.day is None or t.day < horizon)
+        out.lines[i] = fr.task_line(t) + (fr.NO_ROOM if no_room else "")
+
+
+async def report(bot: Bot, chat_id: int, ex: Executor, rp: planning.Replan) -> None:
+    """Events deleted by hand: ask, one message each."""
+    for tid in rp.deleted:
+        t = ex.get_task(tid)
+        if t is None:
+            continue
+        rows = [
+            [
+                btn(fr.DROP_BUTTON, DeletedCb(task_id=tid, keep=False)),
+                btn(fr.REPLAN_BUTTON, DeletedCb(task_id=tid, keep=True)),
+            ]
+        ]
+        await send(bot, chat_id, fr.deleted_question(t.title), rows, None)
+
+
+async def plan_forever(bot: Bot, chat_id: int, ex: Executor) -> None:
+    """Every 10 min: notice calendar edits, let time pass, keep the plan valid."""
+    while True:
+        try:
+            await report(bot, chat_id, ex, await planning.replan(ex))
+        except Exception:
+            log.exception("plan_loop_failed")
+        await asyncio.sleep(600)
 
 
 async def keep_raw(
@@ -166,7 +243,10 @@ async def keep_raw(
 
 async def answer_query(bot: Bot, chat_id: int, ex: Executor, q: Query) -> None:
     if q.kind == "agenda":
-        await bot.send_message(chat_id, await agenda(ex, q.day or datetime.now(TZ).date()))
+        text, markup = await agenda(ex, q.day or datetime.now(TZ).date())
+        await bot.send_message(chat_id, text, reply_markup=markup)
+    elif q.kind == "routine":
+        await bot.send_message(chat_id, fr.routine_text(ex.routine()))
     elif q.kind == "list":
         text, markup = list_view(ex, q.list_name or "courses")
         await bot.send_message(chat_id, text, reply_markup=markup)
@@ -202,12 +282,19 @@ async def add(message: Message, command: CommandObject, ex: Executor) -> None:
 
 @router.message(Command("today"))
 async def today(message: Message, ex: Executor) -> None:
-    await message.answer(await agenda(ex, datetime.now(TZ).date()))
+    text, markup = await agenda(ex, datetime.now(TZ).date())
+    await message.answer(text, reply_markup=markup)
 
 
 @router.message(Command("tomorrow"))
 async def tomorrow(message: Message, ex: Executor) -> None:
-    await message.answer(await agenda(ex, datetime.now(TZ).date() + timedelta(days=1)))
+    text, markup = await agenda(ex, datetime.now(TZ).date() + timedelta(days=1))
+    await message.answer(text, reply_markup=markup)
+
+
+@router.message(Command("routine"))
+async def routine(message: Message, ex: Executor) -> None:
+    await message.answer(fr.routine_text(ex.routine()))
 
 
 @router.message(Command("inbox", "backlog"))
@@ -238,6 +325,7 @@ async def undo_last(message: Message, bot: Bot, ex: Executor) -> None:
         log.exception("undo_failed", batch_id=batch.id)
         await message.answer(fr.UNDO_FAILED)
         return
+    await report(bot, message.chat.id, ex, await planning.replan(ex))
     if batch.reply_msg_id:
         with suppress(TelegramBadRequest):
             await bot.edit_message_text(
@@ -305,8 +393,26 @@ async def voice_queue_forever(
         await asyncio.sleep(300)
 
 
+STRONG_AFTER = 2  # corrections of the same message before the stronger model takes over
+
+
+def pick_llm(
+    text: str, llm: LLMRouter | None, strong: LLMRouter | None
+) -> tuple[LLMRouter | None, str]:
+    """Usual chain, or (after repeated corrections) the stronger model + a note saying so."""
+    if strong and text.count(fr.CORRECTION_MARK) >= STRONG_AFTER:
+        return strong, fr.STRONG_NOTE
+    return llm, ""
+
+
 @router.message(F.text & ~F.text.startswith("/"))
-async def text_msg(message: Message, bot: Bot, ex: Executor, llm: LLMRouter | None) -> None:
+async def text_msg(
+    message: Message,
+    bot: Bot,
+    ex: Executor,
+    llm: LLMRouter | None,
+    llm_strong: LLMRouter | None,
+) -> None:
     text = message.text or ""
     reply = message.reply_to_message
     batch = (
@@ -326,14 +432,17 @@ async def text_msg(message: Message, bot: Bot, ex: Executor, llm: LLMRouter | No
                 fr.CORRECTED, chat_id=message.chat.id, message_id=reply.message_id
             )
         text = fr.correction(batch.text, text)
-    await handle(bot, message.chat.id, text, ex, llm, via="text", reply_to=message.message_id)
+    chosen, note = pick_llm(text, llm, llm_strong)
+    await handle(
+        bot, message.chat.id, text, ex, chosen, via="text", reply_to=message.message_id, prefix=note
+    )
 
 
 # --- buttons --------------------------------------------------------------------------------
 
 
 @router.callback_query(UndoCb.filter())
-async def undo_cb(cb: CallbackQuery, callback_data: UndoCb, ex: Executor) -> None:
+async def undo_cb(cb: CallbackQuery, callback_data: UndoCb, bot: Bot, ex: Executor) -> None:
     try:
         done = await ex.undo(callback_data.batch_id)
     except Exception:
@@ -341,6 +450,8 @@ async def undo_cb(cb: CallbackQuery, callback_data: UndoCb, ex: Executor) -> Non
         await cb.answer(fr.UNDO_FAILED, show_alert=True)
         return
     await cb.answer(None if done else fr.ALREADY_UNDONE)
+    if done:
+        await report(bot, cb.from_user.id, ex, await planning.replan(ex))
     if isinstance(cb.message, Message):
         with suppress(TelegramBadRequest):  # double tap: already edited
             await cb.message.edit_text(fr.UNDONE)
@@ -407,30 +518,26 @@ async def clear_cb(cb: CallbackQuery, callback_data: ClearCb, ex: Executor) -> N
             await cb.message.edit_text(text, reply_markup=markup)
 
 
-@router.callback_query()
-async def stale_cb(cb: CallbackQuery) -> None:
-    """Buttons from an older version (e.g. Phase 1 undo): answer instead of spinning."""
-    await cb.answer(fr.EXPIRED)
-
-
 # --- agenda ---------------------------------------------------------------------------------
 
 
-async def agenda(ex: Executor, day: date) -> str:
+async def agenda(ex: Executor, day: date) -> tuple[str, InlineKeyboardMarkup | None]:
+    """The day's calendar; ✅ / ❌ under each of our tasks still to do."""
     if ex.gcal is None:
-        return fr.CALENDAR_NOT_CONFIGURED
+        return fr.CALENDAR_NOT_CONFIGURED, None
     start = datetime.combine(day, time.min, TZ)
     try:
         events = await ex.gcal.events_between(start, start + timedelta(days=1))
     except Exception:
         log.exception("gcal_list_failed")
-        return fr.CALENDAR_ERROR
+        return fr.CALENDAR_ERROR, None
+    tasks = ex.get_tasks([tid for ev in events if (tid := task_id_of(ev)) is not None])
 
     def sort_key(ev: dict[str, Any]) -> float:
         span = event_span(ev)
         return 0.0 if span is None else span[0].timestamp()  # all-day first
 
-    lines = []
+    lines, rows = [], []
     for ev in sorted(events, key=sort_key):
         span = event_span(ev)
         when = (
@@ -438,5 +545,164 @@ async def agenda(ex: Executor, day: date) -> str:
             if span is None
             else f"{span[0].astimezone(TZ):%H:%M}–{span[1].astimezone(TZ):%H:%M}"
         )
-        lines.append(f"{when}  {ev.get('summary', fr.NO_TITLE)}")
-    return fr.agenda(datetime.now(TZ).date(), day, lines, ex.todo_on(day))
+        t = tasks.get(task_id_of(ev) or 0)
+        done = "✅ " if t and t.status == TaskStatus.done else ""
+        lines.append(f"{when}  {done}{ev.get('summary', fr.NO_TITLE)}")
+        if t and t.status in (TaskStatus.planned, TaskStatus.in_progress):
+            rows.append(
+                [
+                    btn(f"✅ {t.title[:28]}", DoneCb(task_id=t.id)),
+                    btn("❌", NotDoneCb(task_id=t.id)),
+                ]
+            )
+    text = fr.agenda(datetime.now(TZ).date(), day, lines, ex.todo_on(day))
+    return text, InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def refresh_agenda(cb: CallbackQuery, ex: Executor, day: date) -> None:
+    if isinstance(cb.message, Message):
+        text, markup = await agenda(ex, day)
+        with suppress(TelegramBadRequest):
+            await cb.message.edit_text(text, reply_markup=markup)
+
+
+def day_of(start: datetime | None) -> date:
+    return (start or datetime.now(TZ)).astimezone(TZ).date()
+
+
+# --- ✅ / ❌ (CLAUDE.md §7.5) -------------------------------------------------------------
+
+
+@router.callback_query(DoneCb.filter())
+async def done_cb(cb: CallbackQuery, callback_data: DoneCb, bot: Bot, ex: Executor) -> None:
+    t = ex.get_task(callback_data.task_id)
+    key = ("dn", cb.from_user.id, callback_data.task_id)
+    if t is None or t.status in (TaskStatus.done, TaskStatus.dropped) or key in _busy:
+        await cb.answer(fr.EXPIRED)
+        return
+    _busy.add(key)
+    try:
+        await ex.apply([CompleteTask(task_id=t.id)], f"✅ {t.title}", source="user")
+        await cb.answer(fr.done_line(t.title))
+        await report(bot, cb.from_user.id, ex, await planning.replan(ex))
+        await refresh_agenda(cb, ex, day_of(t.start))
+    finally:
+        _busy.discard(key)
+
+
+@router.callback_query(NotDoneCb.filter())
+async def not_done_cb(cb: CallbackQuery, callback_data: NotDoneCb) -> None:
+    await cb.answer()
+    if isinstance(cb.message, Message):
+        tid = callback_data.task_id
+        rows = [
+            [btn(fr.REASONS[i], ReasonCb(task_id=tid, i=i)) for i in pair]
+            for pair in ((0, 1), (2, 3))
+        ]
+        with suppress(TelegramBadRequest):
+            await cb.message.edit_reply_markup(
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+            )
+
+
+@router.callback_query(ReasonCb.filter())
+async def reason_cb(cb: CallbackQuery, callback_data: ReasonCb, bot: Bot, ex: Executor) -> None:
+    t = ex.get_task(callback_data.task_id)
+    key = ("rs", cb.from_user.id, callback_data.task_id)
+    if t is None or t.status not in (TaskStatus.planned, TaskStatus.in_progress) or key in _busy:
+        await cb.answer(fr.EXPIRED)
+        return
+    _busy.add(key)
+    try:
+        reason = fr.REASON_KEYS[callback_data.i % len(fr.REASON_KEYS)]
+        bid = await ex.not_done(t.id, reason, datetime.now(TZ))
+        await cb.answer()
+        await report(bot, cb.from_user.id, ex, await planning.replan(ex))
+        moved = ex.get_task(t.id)
+        if bid is not None and moved is not None:
+            rows = [[btn(fr.UNDO_BUTTON, UndoCb(batch_id=bid))]]
+            await send(bot, cb.from_user.id, fr.replaced_line(moved), rows, None)
+        await refresh_agenda(cb, ex, day_of(t.start))
+    finally:
+        _busy.discard(key)
+
+
+@router.callback_query(DeletedCb.filter())
+async def deleted_cb(cb: CallbackQuery, callback_data: DeletedCb, bot: Bot, ex: Executor) -> None:
+    t = ex.get_task(callback_data.task_id)
+    if t is None or t.status != TaskStatus.inbox or not isinstance(cb.message, Message):
+        await cb.answer(fr.EXPIRED)
+        return
+    await cb.answer()
+    if callback_data.keep:
+        await ex.requeue(t.id)
+        await report(bot, cb.from_user.id, ex, await planning.replan(ex))
+        moved = ex.get_task(t.id)
+        text = fr.replaced_line(moved) if moved else fr.EXPIRED
+    else:
+        await ex.apply([DeleteTask(task_id=t.id)], f"🗑️ {t.title}", source="user")
+        text = fr.dropped_line(t.title)
+    with suppress(TelegramBadRequest):
+        await cb.message.edit_text(text)
+
+
+# --- change of plans (CLAUDE.md §7.7): preview, then apply on ✅ -------------------------------
+
+
+async def propose_change(bot: Bot, chat_id: int, ex: Executor, c: ChangeOfPlans) -> None:
+    start, end = c.start, c.end()
+    try:
+        pv = await planning.preview_block(ex, start, end)
+    except Exception:
+        log.exception("preview_failed")
+        await send(bot, chat_id, fr.CALENDAR_ERROR, [], None)
+        return
+    if pv is None:
+        await send(bot, chat_id, fr.CALENDAR_NOT_CONFIGURED, [], None)
+        return
+
+    def data(go: bool) -> ChangeCb:
+        return ChangeCb(go=go, start=int(start.timestamp() // 60), end=int(end.timestamp() // 60))
+
+    rows = [[btn(fr.VALIDATE_BUTTON, data(True)), btn(fr.UNDO_BUTTON, data(False))]]
+    await send(bot, chat_id, fr.change_preview(start, end, pv.moved, pv.kept), rows, None)
+
+
+@router.callback_query(ChangeCb.filter())
+async def change_cb(cb: CallbackQuery, callback_data: ChangeCb, bot: Bot, ex: Executor) -> None:
+    msg = cb.message
+    key = ("cp", cb.from_user.id, callback_data.start, callback_data.end)
+    if not isinstance(msg, Message) or key in _busy:
+        await cb.answer()
+        return
+    _busy.add(key)
+    try:
+        await cb.answer()
+        with suppress(TelegramBadRequest):
+            await msg.edit_reply_markup(reply_markup=None)  # a second tap does nothing
+        if not callback_data.go:
+            with suppress(TelegramBadRequest):
+                await msg.edit_text(fr.NOTHING_CHANGED)
+            return
+        start = datetime.fromtimestamp(callback_data.start * 60, TZ)
+        minutes = callback_data.end - callback_data.start
+        block = CreateFixedEvent(title=fr.BLOCK_TITLE, start=start, duration_min=minutes)
+        out = await ex.apply([block], fr.BLOCK_TITLE, source="user")
+        rp = await planning.replan(ex)
+        await report(bot, cb.from_user.id, ex, rp)
+        moved = [t for t in ex.get_tasks(rp.changed).values()]
+        rows = [[btn(fr.UNDO_BUTTON, UndoCb(batch_id=out.batch_id))]]
+        with suppress(TelegramBadRequest):
+            await msg.edit_text(
+                fr.change_done(start, datetime.fromtimestamp(callback_data.end * 60, TZ), moved),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            )
+    finally:
+        _busy.discard(key)
+
+
+# Last: handlers match in order, this one takes any button nobody else knows.
+@router.callback_query()
+async def stale_cb(cb: CallbackQuery) -> None:
+    """Buttons from an older version (e.g. Phase 1 undo): answer instead of spinning."""
+    await cb.answer(fr.EXPIRED)

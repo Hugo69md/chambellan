@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,20 @@ from aiogram.types import BotCommand
 from app.bot import setup
 from app.bot.accounts import Accounts, per_user
 from app.bot.executor import Executor
-from app.bot.handlers import router, voice_queue_forever
+from app.bot.handlers import plan_forever, router, voice_queue_forever
 from app.config import Settings
 from app.db.backup import backups_forever
 from app.i18n import fr
-from app.nlu.llm_router import groq_client, router_from_settings
+from app.nlu.llm_router import (
+    groq_client,
+    low_balance,
+    openrouter_credit,
+    router_from_settings,
+    strong_router,
+)
 
 log = structlog.get_logger()
+DAY = timedelta(days=1)
 
 
 async def ping_forever(url: str) -> None:
@@ -31,6 +39,24 @@ async def ping_forever(url: str) -> None:
             except (aiohttp.ClientError, TimeoutError):
                 log.warning("healthcheck_ping_failed")
             await asyncio.sleep(300)
+
+
+async def credit_forever(bot: Bot, ex: Executor, s: Settings) -> None:
+    """Every 6 h: OpenRouter balance under the threshold → tell Hugo, at most once a day."""
+    assert s.openrouter_api_key is not None
+    key = s.openrouter_api_key.get_secret_value()
+    while True:
+        got = await openrouter_credit(key)
+        balance = low_balance(*got, s.openrouter_low_balance_usd) if got else None
+        last = ex.setting("credit_alert_at")
+        now = datetime.now(UTC)
+        if balance is not None and (last is None or now - datetime.fromisoformat(last) > DAY):
+            try:
+                await bot.send_message(s.telegram_user_id, fr.low_credit(balance))
+                ex.set_setting("credit_alert_at", now.isoformat())
+            except Exception:
+                log.exception("credit_alert_failed")
+        await asyncio.sleep(6 * 3600)
 
 
 def setup_logging() -> None:
@@ -67,18 +93,19 @@ async def main() -> None:
     background: list[asyncio.Task[Any]] = []
 
     def start_jobs(uid: int, home: Path, ex: Executor) -> None:
-        """Per user: daily backup of their DB (weekly copy to them), their voice queue."""
+        """Per user: daily DB backup (weekly copy to them), voice queue, planner loop."""
         background.append(asyncio.create_task(backups_forever(accounts.db_file(uid), bot, uid)))
         background.append(
             asyncio.create_task(voice_queue_forever(bot, uid, ex, llm, stt, home / "voice"))
         )
+        background.append(asyncio.create_task(plan_forever(bot, uid, ex)))
 
     accounts = Accounts(settings, start_jobs)
     for uid in accounts.known():  # migrates each DB, restarts their jobs
         accounts.get(uid)
 
     # Injected into handlers by argument name; `ex`, `home`, `accounts` by `per_user`.
-    dp = Dispatcher(llm=llm, stt=stt)
+    dp = Dispatcher(llm=llm, llm_strong=strong_router(settings, llm), stt=stt)
     dp.update.outer_middleware(per_user(accounts))
     dp.include_router(setup.router)  # first: /start, /setup and pasted calendar ids
     dp.include_router(router)
@@ -87,6 +114,9 @@ async def main() -> None:
     )
     if settings.healthcheck_url:
         background.append(asyncio.create_task(ping_forever(settings.healthcheck_url)))
+    if settings.openrouter_api_key and settings.openrouter_paid_model:
+        admin = accounts.get(accounts.admin)  # Hugo pays, Hugo is told
+        background.append(asyncio.create_task(credit_forever(bot, admin, settings)))
 
     log.info(
         "bot_starting",

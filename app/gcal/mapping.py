@@ -45,9 +45,22 @@ def task_event(
     return _event(event_id, title, start, end, private)
 
 
-def fixed_event(event_id: str, title: str, start: datetime, end: datetime) -> dict[str, Any]:
+def fixed_event(
+    event_id: str, title: str, start: datetime, end: datetime, weekly: bool = False
+) -> dict[str, Any]:
     """Body for a fixed event in 📌 Fixe (appointment, shift): ours, but locked."""
-    return _event(event_id, title, start, end, {"locked": "true", "kind": "fixed"})
+    body = _event(event_id, title, start, end, {"locked": "true", "kind": "fixed"})
+    if weekly:
+        body["recurrence"] = ["RRULE:FREQ=WEEKLY"]
+    return body
+
+
+def task_id_of(event: Mapping[str, Any]) -> int | None:
+    """The task behind one of our 🤖 Planning blocks."""
+    p = _private(event)
+    if not is_ours(event) or p.get("kind") != "task" or not p.get("task_id", "").isdigit():
+        return None
+    return int(p["task_id"])
 
 
 def event_span(event: Mapping[str, Any]) -> tuple[datetime, datetime] | None:

@@ -28,8 +28,16 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     openrouter_api_key: SecretStr | None = None
     # Free models rotate: refresh from openrouter.ai/models?supported_parameters=tools
+    # At most 3 (OpenRouter's limit). 2026-12-25: nemotron-3-ultra's provider returned 404,
+    # gemma/glm are often rate-limited; nemotron-3.5-super-vl answered.
     openrouter_models: list[str] = [
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-super-vl:free",
         "google/gemma-4-31b-it:free",
         "z-ai/glm-5.3:free",
     ]
+    # Last resort, paid from Hugo's OpenRouter credit (~0.02 cent/message). Empty: off.
+    openrouter_paid_model: str | None = "openai/gpt-oss-120b"
+    openrouter_low_balance_usd: float = 1.0  # Hugo gets a Telegram message below this
+    # From the 2nd correction of the same message ("non, c'est…" twice): a stronger model.
+    # ~0.6 cent per use. Empty: off.
+    strong_model: str | None = "anthropic/claude-sonnet-5.5"

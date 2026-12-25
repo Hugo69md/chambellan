@@ -7,7 +7,7 @@ the rows from the audit log, then syncs again (CLAUDE.md §5).
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -19,11 +19,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import TZ
 from app.domain.models import AuditLog, Batch, ListItem, Setting, Task, TaskStatus
 from app.gcal.client import GCal
-from app.gcal.mapping import fixed_event, task_event
+from app.gcal.mapping import event_span, fixed_event, is_our_fixed, task_event
 from app.i18n import fr
 from app.nlu.actions import (
     Action,
     AddListItem,
+    CancelFixedEvent,
     ChangeOfPlans,
     CompleteTask,
     CreateFixedEvent,
@@ -48,6 +49,7 @@ SNAP = (
     *("pinned", "block_min", "not_before", "postpone_count", "not_done_reason"),
 )
 EVENT_MIN = 60
+CANCEL_DAYS = 60  # "supprime mes shifts" looks this far ahead for one-off events
 
 
 def snap(t: Task) -> dict[str, Any]:
@@ -113,6 +115,8 @@ class Executor:
                 line, tid = await self._create_task(out.batch_id, a, via, source)
             elif isinstance(a, CreateFixedEvent):
                 line, tid = await self._create_fixed(out.batch_id, a, via, source)
+            elif isinstance(a, CancelFixedEvent):
+                line = await self._cancel_fixed(out.batch_id, a, source)
             elif isinstance(a, AddListItem):
                 line = self._add_items(out.batch_id, a, source)
             elif isinstance(a, RemoveFromList):
@@ -220,6 +224,46 @@ class Executor:
             after = {"title": a.title, "start": a.start.isoformat()}
             self._audit(s, bid, source, "fixed_event", eid, a, None, after)
         return fr.fixed_line(a.title, a.start, end, a.weekly), None
+
+    async def _cancel_fixed(self, bid: int, a: CancelFixedEvent, source: str) -> str:
+        if self.gcal is None or self.gcal.fixe_id is None:
+            return fr.CALENDAR_NOT_CONFIGURED
+        fixe = self.gcal.fixe_id
+        lo = datetime.combine(a.day, time(0), TZ) if a.day else datetime.now(TZ)
+        hi = lo + (timedelta(days=1) if a.day else timedelta(days=CANCEL_DAYS))
+        word = a.title.strip().lower()
+
+        def wanted(ev: dict[str, Any]) -> bool:
+            span = event_span(ev)
+            if not (is_our_fixed(ev) and word in ev.get("summary", "").lower()):
+                return False
+            # "pas mardi": what starts Tuesday, not Monday's night shift ending Tuesday 05:25
+            return a.day is None or (span is not None and span[0].astimezone(TZ).date() == a.day)
+
+        hits = [ev for ev in await self.gcal.events_between(lo, hi) if wanted(ev)]
+        gone: list[tuple[str, datetime | None, bool]] = []  # title, start, whole series
+        series_done: set[str] = set()
+        for ev in hits:
+            series = ev.get("recurringEventId")
+            target = ev
+            if series and not a.day:  # "supprime mes shifts": the weekly series itself, once
+                if series in series_done:
+                    continue
+                series_done.add(series)
+                target = await self.gcal.get(series, fixe) or ev
+            await self.gcal.delete_ours(target["id"], fixe)
+            keep = {
+                k: target[k]
+                for k in ("summary", "start", "end", "recurrence", "extendedProperties")
+                if k in target
+            }
+            with self.db.begin() as s:
+                self._audit(s, bid, source, "fixed_event", target["id"], a, {"body": keep}, None)
+            span = event_span(ev)
+            gone.append(
+                (ev.get("summary", ""), span[0] if span else None, bool(series and not a.day))
+            )
+        return fr.cancelled_line(a.title, gone)
 
     def _add_items(self, bid: int, a: AddListItem, source: str) -> str:
         name = list_key(a.list_name)
@@ -362,8 +406,13 @@ class Executor:
                 else:
                     s.merge(Setting(key=row.entity_id, value=old))
         elif row.entity == "fixed_event":
-            if self.gcal and self.gcal.fixe_id:
+            if not (self.gcal and self.gcal.fixe_id):
+                return
+            if row.before is None:  # we created it: remove it
                 await self.gcal.delete_ours(row.entity_id, self.gcal.fixe_id)
+            else:  # we removed it: put a copy back (new id: Google keeps the old one deleted)
+                body = {**row.before["body"], "id": uuid4().hex}
+                await self.gcal.insert(body, self.gcal.fixe_id)
         elif row.before is None:  # a task we created
             with self.db() as s:
                 t = s.get(Task, int(row.entity_id))
@@ -391,6 +440,18 @@ class Executor:
                 .order_by(Batch.id.desc())
                 .limit(1)
             ).first()
+
+    def batch_actions(self, batch_id: int) -> list[dict[str, Any]]:
+        """What the LLM proposed in that batch (for a /probleme ticket)."""
+        with self.db() as s:
+            q = select(AuditLog.action).where(AuditLog.batch_id == batch_id).order_by(AuditLog.id)
+            out, seen = [], set()
+            for action in s.scalars(q).all():
+                key = repr(action)  # one action can touch several rows (3 list items)
+                if action and key not in seen:
+                    seen.add(key)
+                    out.append({k: v for k, v in action.items() if v not in (None, False, "", [])})
+            return out
 
     def batch_by_reply(self, msg_id: int) -> Batch | None:
         with self.db() as s:

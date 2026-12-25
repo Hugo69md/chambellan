@@ -110,6 +110,15 @@
     {"text": "je bosse lundi et mardi de 21h à 5h30", "expect": [
       {"type": "create_fixed_event", "start": "2026-12-21T21:00"},
       {"type": "create_fixed_event", "start": "2026-12-22T21:00"}]},
+    {"text": "je travaille du dimanche au jeudi, je commence à 21h et finis à 5h40 le dimanche et je commence à 21h35 et finis à 5h25 du lundi au jeudi", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-20T21:00", "end_time": "05:40", "weekly": true},
+      {"type": "create_fixed_event", "start": "2026-12-21T21:35", "end_time": "05:25", "weekly": true},
+      {"type": "create_fixed_event", "start": "2026-12-22T21:35", "end_time": "05:25", "weekly": true},
+      {"type": "create_fixed_event", "start": "2026-12-23T21:35", "end_time": "05:25", "weekly": true},
+      {"type": "create_fixed_event", "start": "2026-12-24T21:35", "end_time": "05:25", "weekly": true}]},
+    {"text": "cette semaine je bosse lundi et jeudi de 21h à 5h", "expect": [
+      {"type": "create_fixed_event", "start": "2026-12-21T21:00", "weekly": false},
+      {"type": "create_fixed_event", "start": "2026-12-24T21:00", "weekly": false}]},
     {"text": "cours de maths tous les mercredis de 14h à 15h30", "expect": [
       {"type": "create_fixed_event", "start": "2026-12-23T14:00", "weekly": true}]},
     {"text": "j'ai 40 min de trajet et je dors 9h après le taf", "expect": [
@@ -120,6 +129,8 @@
       {"type": "change_of_plans", "end_time": "17:00"}]},
     {"text": "annule cet après-midi, changement de programme", "expect": [
       {"type": "change_of_plans"}]},
+    {"text": "supprime tous mes shifts", "expect": [{"type": "cancel_fixed_event"}]},
+    {"text": "je ne bosse pas mardi", "expect": [{"type": "cancel_fixed_event", "day": "2026-12-22"}]},
     {"text": "c'est quoi ma routine ?", "expect": [{"type": "query", "kind": "routine"}]},
     {"text": "asdfgh", "expect": [{"type": "clarify"}]},
     {"text": "le truc là", "expect": [{"type": "clarify"}]}

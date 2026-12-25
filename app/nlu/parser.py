@@ -11,6 +11,7 @@ from app.domain.when import resolve_when
 from app.nlu.actions import (
     TOOL,
     Action,
+    CancelFixedEvent,
     ChangeOfPlans,
     CreateFixedEvent,
     CreateTask,
@@ -58,12 +59,14 @@ def is_deadline(a: CreateTask | UpdateTask) -> bool:
 
 def fix_dates(a: Action, now: datetime) -> Action:
     """Python reads Hugo's date words; the LLM's own date is only the fallback."""
-    if not isinstance(a, CreateTask | CreateFixedEvent | UpdateTask | ChangeOfPlans | Query):
+    if not isinstance(
+        a, CreateTask | CreateFixedEvent | UpdateTask | ChangeOfPlans | Query | CancelFixedEvent
+    ):
         return a
     r = resolve_when(a.when, now) if a.when else None
     if r is None:
         return a
-    if isinstance(a, Query):  # "qu'est-ce que j'ai mercredi ?"
+    if isinstance(a, Query | CancelFixedEvent):  # "qu'est-ce que j'ai mercredi ?"
         return a.model_copy(
             update={"day": r.astimezone(TZ).date() if isinstance(r, datetime) else r}
         )

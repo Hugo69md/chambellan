@@ -17,7 +17,8 @@ HELP = (
     "/inbox · /backlog : tes tâches\n"
     "/lists · /list courses : tes listes\n"
     "/undo : annule la dernière action\n"
-    "/setup : connecter ton Google Agenda"
+    "/setup : connecter ton Google Agenda\n"
+    "/probleme : en réponse à un message qui a raté, pour me le signaler"
 )
 COMMANDS = {
     "add": "Ajouter une tâche (sans IA)",
@@ -29,6 +30,7 @@ COMMANDS = {
     "lists": "Listes",
     "undo": "Annuler la dernière action",
     "setup": "Connecter Google Agenda",
+    "probleme": "Signaler un problème (en réponse au message)",
     "help": "Aide",
 }
 
@@ -253,9 +255,11 @@ def routine_line(r: Routine) -> str:
     )
 
 
-def routine_text(r: Routine) -> str:
+def routine_text(r: Routine, shifts: list[tuple[datetime, datetime]] = []) -> str:  # noqa: B006
+    week = "\n".join(f"• {span(a, b)}" for a, b in shifts) or "aucun dans les 7 jours"
     return (
         f"{routine_line(r)}\n\n"
+        f"🏭 Shifts (7 jours) :\n{week}\n\n"
         "Pour changer, écris-le-moi, ex. :\n"
         "« 40 min de trajet, je dors 9h après le taf, sinon de 1h à 9h, max 4 tâches par jour »\n"
         "Tes shifts : « je bosse lundi et mardi de 21h à 5h30 toutes les semaines »"
@@ -291,3 +295,61 @@ def low_credit(balance: float) -> str:
         "Il ne sert que quand Groq et les modèles gratuits sont épuisés. "
         "Recharger : openrouter.ai/settings/credits"
     )
+
+
+def cancelled_line(title: str, gone: list[tuple[str, datetime | None, bool]]) -> str:
+    if not gone:
+        return f"❓ Je ne trouve pas « {title} » dans 📌 Fixe (seulement ce que j'y ai mis)."
+    shown = [
+        f"{t}{' · ' + at(start) if start else ''}{' · chaque semaine' if series else ''}"
+        for t, start, series in gone[:3]
+    ]
+    more = f" (+{len(gone) - 3})" if len(gone) > 3 else ""
+    return "🗑️ Retiré de 📌 Fixe : " + ", ".join(shown) + more
+
+
+# --- /probleme ---
+PROBLEM_HOW = (
+    "↩️ Réponds au message qui pose problème (glisse-le vers la gauche) avec /probleme et "
+    "ce qui ne va pas.\nEx. : /probleme il a mis le rdv lundi au lieu de mardi"
+)
+PROBLEM_SENT = "📨 Merci, c'est signalé à Hugo (avec le message concerné)."
+PROBLEM_FAILED = "⚠️ Je n'ai pas pu envoyer le signalement. Réessaie dans un moment."
+
+
+def ticket_subject(who: str, description: str) -> str:
+    return f"[Bellan] Problème signalé par {who} : {description[:60] or 'sans description'}"
+
+
+def ticket_body(
+    who: str,
+    when: datetime,
+    description: str,
+    quoted: str,
+    original: str | None,
+    actions: list[dict[str, object]],
+    undone: bool | None,
+    providers: str,
+) -> str:
+    lines = [
+        f"Signalé par : {who}",
+        f"Quand : {when.astimezone(TZ):%Y-%m-%d %H:%M} (Paris)",
+        "",
+        "Description :",
+        description or "(aucune)",
+        "",
+        "Message concerné :",
+        quoted or "(sans texte : vocal, photo…)",
+    ]
+    if original is not None:
+        lines += [
+            "",
+            "Ce que la personne avait écrit :",
+            original,
+            "",
+            "Actions comprises par l'IA :",
+        ]
+        lines += [f"- {a}" for a in actions] or ["- (aucune)"]
+        lines.append(f"Annulé depuis : {'oui' if undone else 'non'}")
+    lines += ["", f"IA : {providers}"]
+    return "\n".join(lines)

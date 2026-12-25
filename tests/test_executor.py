@@ -156,3 +156,9 @@ async def test_remove_items_or_whole_list_and_undo(ex: Executor) -> None:
     assert [i.text for i in ex.list_items("courses")] == ["2 litres de lait", "pain", "savon"]
     nothing = await ex.apply([A.RemoveFromList(list_name="pharmacie")], "…")
     assert not nothing.changed
+
+
+async def test_batch_actions_once_each(ex: Executor) -> None:
+    out = await ex.apply([A.AddListItem(items=["pain", "lait"]), A.CreateTask(title="X")], "…")
+    types = [a["type"] for a in ex.batch_actions(out.batch_id)]
+    assert types == ["add_list_item", "create_task"]  # 2 items, 1 action

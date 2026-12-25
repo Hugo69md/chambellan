@@ -1,4 +1,5 @@
 import asyncio
+import time as time_mod
 from contextlib import suppress
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ from aiogram.types import (
 from aiogram.utils.chat_action import ChatActionSender
 
 from app.bot import planning
+from app.bot.accounts import Accounts
 from app.bot.executor import Executor, Outcome
 from app.config import TZ
 from app.domain.models import TaskStatus
@@ -36,6 +38,7 @@ from app.nlu.actions import (
 )
 from app.nlu.llm_router import AllProvidersDown, LLMRouter
 from app.nlu.parser import NotUnderstood, understand
+from app.notify.mail import send_mail
 from app.planner.plan import HORIZON_DAYS
 from app.stt.groq import transcribe
 
@@ -246,7 +249,7 @@ async def answer_query(bot: Bot, chat_id: int, ex: Executor, q: Query) -> None:
         text, markup = await agenda(ex, q.day or datetime.now(TZ).date())
         await bot.send_message(chat_id, text, reply_markup=markup)
     elif q.kind == "routine":
-        await bot.send_message(chat_id, fr.routine_text(ex.routine()))
+        await bot.send_message(chat_id, await routine_text(ex))
     elif q.kind == "list":
         text, markup = list_view(ex, q.list_name or "courses")
         await bot.send_message(chat_id, text, reply_markup=markup)
@@ -292,9 +295,84 @@ async def tomorrow(message: Message, ex: Executor) -> None:
     await message.answer(text, reply_markup=markup)
 
 
+@router.message(Command("probleme"))
+async def probleme(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    ex: Executor,
+    llm: LLMRouter | None,
+    accounts: Accounts,
+) -> None:
+    """A ticket to Hugo: by mail, else on Telegram. Must be a reply to the message at fault."""
+    quoted = message.reply_to_message
+    if quoted is None or message.from_user is None:
+        await message.answer(fr.PROBLEM_HOW)
+        return
+    user = message.from_user
+    who = f"{user.full_name} (id {user.id}, {'Hugo' if user.id == accounts.admin else 'invité'})"
+    batch = (
+        ex.batch_by_reply(quoted.message_id)
+        if quoted.from_user and quoted.from_user.is_bot
+        else None
+    )
+    now = time_mod.monotonic()
+    providers = (
+        ", ".join(
+            f"{p.name}{' (en pause)' if p.down_until > now else ''}"
+            for p in (llm.providers if llm else [])
+        )
+        or "aucune"
+    )
+    description = (command.args or "").strip()
+    body = fr.ticket_body(
+        who,
+        message.date,
+        description,
+        quoted.text or quoted.caption or "",
+        batch.text if batch else None,
+        ex.batch_actions(batch.id) if batch else [],
+        batch.undone if batch else None,
+        providers,
+    )
+    subject = fr.ticket_subject(user.full_name, description)
+    sent = await send_mail(accounts.s, subject, body)
+    if not sent:  # never lose a ticket: Hugo gets it on Telegram
+        try:
+            await bot.send_message(accounts.admin, f"📨 {subject}\n\n{body}"[:4000])
+            sent = True
+        except Exception:
+            log.exception("ticket_telegram_failed")
+    log.info("ticket", sent=sent, by=user.id, has_batch=batch is not None)
+    await message.answer(fr.PROBLEM_SENT if sent else fr.PROBLEM_FAILED)
+
+
 @router.message(Command("routine"))
-async def routine(message: Message, ex: Executor) -> None:
-    await message.answer(fr.routine_text(ex.routine()))
+async def routine(
+    message: Message, command: CommandObject, bot: Bot, ex: Executor, llm: LLMRouter | None
+) -> None:
+    if command.args:  # "/routine je travaille du dimanche au jeudi…": a normal message
+        await handle(
+            bot, message.chat.id, command.args, ex, llm, via="text", reply_to=message.message_id
+        )
+        return
+    await message.answer(await routine_text(ex))
+
+
+async def routine_text(ex: Executor) -> str:
+    """Settings + the work shifts of the next 7 days (from the calendar)."""
+    r = ex.routine()
+    shifts: list[tuple[datetime, datetime]] = []
+    if ex.gcal is not None:
+        start = datetime.now(TZ)
+        try:
+            events = await ex.gcal.events_between(start, start + timedelta(days=7))
+        except Exception:
+            log.exception("gcal_list_failed")
+            events = []
+        spans = [(event_span(ev), ev.get("summary", "")) for ev in events]
+        shifts = sorted(s for s, title in spans if s and r.is_work(title))
+    return fr.routine_text(r, shifts)
 
 
 @router.message(Command("inbox", "backlog"))

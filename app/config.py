@@ -41,3 +41,10 @@ class Settings(BaseSettings):
     # From the 2nd correction of the same message ("non, c'est…" twice): a stronger model.
     # ~0.6 cent per use. Empty: off.
     strong_model: str | None = "anthropic/claude-sonnet-5.5"
+
+    # /probleme tickets by mail (Gmail: an app password). Without it: to Hugo on Telegram.
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: SecretStr | None = None
+    ticket_to: str | None = None  # default: smtp_user

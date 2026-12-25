@@ -55,6 +55,11 @@ def fixed_event(
     return body
 
 
+def is_our_fixed(event: Mapping[str, Any]) -> bool:
+    """A 📌 Fixe event the bot created (appointment, shift, block): the bot may remove it."""
+    return is_ours(event) and _private(event).get("kind") != "task"
+
+
 def task_id_of(event: Mapping[str, Any]) -> int | None:
     """The task behind one of our 🤖 Planning blocks."""
     p = _private(event)

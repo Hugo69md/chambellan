@@ -104,6 +104,16 @@ class UpdateTask(_Action):
     deadline: date | None = None
 
 
+class CancelFixedEvent(_Action):
+    """Remove the bot's 📌 Fixe events whose title contains `title`: on `day` only, or all
+    from now on (a weekly one: the whole series)."""
+
+    type: Literal["cancel_fixed_event"] = "cancel_fixed_event"
+    title: str = Field(min_length=1)
+    day: date | None = None
+    when: str | None = None
+
+
 class SetRoutine(_Action):
     type: Literal["set_routine"] = "set_routine"
     commute_min: int | None = None
@@ -147,6 +157,7 @@ Action = Annotated[
     | CompleteTask
     | DeleteTask
     | UpdateTask
+    | CancelFixedEvent
     | SetRoutine
     | ChangeOfPlans
     | Query
@@ -187,6 +198,7 @@ TOOL: dict[str, Any] = {
                                     "complete_task",
                                     "delete_task",
                                     "update_task",
+                                    "cancel_fixed_event",
                                     "set_routine",
                                     "change_of_plans",
                                     "query",

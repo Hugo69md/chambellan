@@ -87,13 +87,14 @@ class GCal:
 
         await self._run(call)
 
-    async def get(self, event_id: str) -> dict[str, Any] | None:
-        """One 🤖 Planning event, None if it's gone (deleted, cancelled)."""
+    async def get(self, event_id: str, calendar: str | None = None) -> dict[str, Any] | None:
+        """One event (🤖 Planning by default), None if it's gone (deleted, cancelled)."""
+        cal = calendar or self.planning_id
 
         def call() -> dict[str, Any] | None:
             try:
                 ev: dict[str, Any] = (
-                    self._svc.events().get(calendarId=self.planning_id, eventId=event_id).execute()
+                    self._svc.events().get(calendarId=cal, eventId=event_id).execute()
                 )
             except HttpError as e:
                 if e.resp.status in (404, 410):

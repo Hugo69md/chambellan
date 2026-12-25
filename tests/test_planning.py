@@ -41,8 +41,8 @@ class FakeGCal:
     async def delete_ours(self, event_id: str, calendar: str | None = None) -> None:
         self.cal[calendar or "planning"].pop(event_id, None)
 
-    async def get(self, event_id: str) -> dict[str, Any] | None:
-        return self.cal["planning"].get(event_id)
+    async def get(self, event_id: str, calendar: str | None = None) -> dict[str, Any] | None:
+        return self.cal[calendar or "planning"].get(event_id)
 
     async def events_between(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
         out = []
@@ -190,3 +190,56 @@ def test_fixed_event_end_time_overnight_and_weekly() -> None:
     assert fixed_event("x", "Maths", at(14), at(15), weekly=True)["recurrence"] == [
         "RRULE:FREQ=WEEKLY"
     ]
+
+
+def fixe_titles(ex: Executor) -> list[str]:
+    return sorted(ev["summary"] for ev in g(ex).cal["fixe"].values())
+
+
+# "Supprime mes shifts" looks from now on: these tests use a Monday ahead of the real clock.
+SOON = date.today() + timedelta(days=7 - date.today().weekday() + 7)
+
+
+async def test_cancel_duplicates_one_day_or_a_weekly_series(ex: Executor) -> None:
+    shift = {"title": "Shift", "end_time": "05:25"}
+    twice = [A.CreateFixedEvent(start=at(21, 35, SOON), **shift) for _ in range(2)]  # type: ignore[arg-type]
+    tue = A.CreateFixedEvent(start=at(21, 35, SOON + timedelta(days=1)), **shift)  # type: ignore[arg-type]
+    await ex.apply([*twice, tue, A.CreateFixedEvent(title="Dentiste", start=at(15, d=SOON))], "…")
+
+    one_day = await ex.apply([A.CancelFixedEvent(title="shift", day=SOON + timedelta(days=1))], "…")
+    assert fixe_titles(ex) == ["Dentiste", "Shift", "Shift"]  # only Tuesday's went
+    out = await ex.apply([A.CancelFixedEvent(title="SHIFT")], "…")
+    assert fixe_titles(ex) == ["Dentiste"] and "Retiré" in (out.lines[0] or "")
+    assert await ex.undo(out.batch_id)  # both copies come back (new ids)
+    assert fixe_titles(ex) == ["Dentiste", "Shift", "Shift"]
+    assert await ex.undo(one_day.batch_id) and len(fixe_titles(ex)) == 4
+
+    none = await ex.apply([A.CancelFixedEvent(title="kiné")], "…")
+    assert not none.changed and "Je ne trouve pas" in (none.lines[0] or "")
+
+
+async def test_cancel_a_weekly_series_or_one_occurrence(ex: Executor) -> None:
+    master = {
+        "id": "m1",
+        "summary": "Shift",
+        "start": {"dateTime": at(21, 35, SOON - timedelta(days=70)).isoformat()},
+        "end": {"dateTime": at(5, 25, SOON - timedelta(days=69)).isoformat()},
+        "recurrence": ["RRULE:FREQ=WEEKLY"],
+        "extendedProperties": {"private": {"managed_by": "assistant", "kind": "fixed"}},
+    }
+    week = {**master, "id": "m1_20261221", "recurringEventId": "m1"}
+    week |= {
+        "start": {"dateTime": at(21, 35, SOON).isoformat()},
+        "end": {"dateTime": at(5, 25, SOON + timedelta(days=1)).isoformat()},
+    }
+    del week["recurrence"]
+    g(ex).cal["fixe"] |= {"m1": master, "m1_20261221": week}
+
+    await ex.apply([A.CancelFixedEvent(title="shift", day=SOON)], "…")  # "pas lundi"
+    assert set(g(ex).cal["fixe"]) == {"m1"}  # that night only, the series stays
+    g(ex).cal["fixe"]["m1_20261221"] = week
+    out = await ex.apply([A.CancelFixedEvent(title="shift")], "…")  # "supprime mes shifts"
+    assert "m1" not in g(ex).cal["fixe"] and "chaque semaine" in (out.lines[0] or "")
+    assert await ex.undo(out.batch_id)
+    back = [ev for ev in g(ex).cal["fixe"].values() if ev.get("recurrence")]
+    assert len(back) == 1 and back[0]["id"] != "m1"  # the series, re-created
